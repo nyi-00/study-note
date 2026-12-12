@@ -558,25 +558,53 @@ const AI = {
       throw fail('AIモデルを読み込めません：' + (e1.message || e1));
     }
   },
-  unload() { const e = this.engine; this.engine = null; this.loading = null; try { if (e && e.unload) e.unload().catch(() => {}); } catch (x) {} },
+  // Release the failed WebGPU/WASM engine before attempting to load another.
+  async unload() {
+    const pending = this.loading;
+    if (pending) { try { await pending; } catch (_) {} }
+    const e = this.engine; this.engine = null; this.modelId = null;
+    try { if (e && e.unload) await e.unload(); } catch (err) { console.warn('AI unload:', err); }
+  },
   chat(system, user, opt = {}) {
     const run = async () => {
-      const eng = await this.ensure(opt.onProgress);
+      let eng = await this.ensure(opt.onProgress);
+      let model = this.modelId || this.wanted();
       const req = { messages: [{ role: 'system', content: system }, { role: 'user', content: user }], temperature: opt.temperature ?? 0.3, max_tokens: opt.max_tokens ?? 1200, stream: false };
       if (opt.json) req.response_format = { type: 'json_object' };
-      let res;
-      const go = async (e) => {
-        try { return await e.chat.completions.create(req); }
+      const detail = e => String(e && e.message || e || '不明');
+      const fatal = e => /exit\s*\(\s*[1-9]\d*\s*\)|Program terminated|abort|out of memory|memory access out of bounds|device.*lost|context.*lost|Model not loaded|reload|RuntimeError|GPU.*(?:error|fail)/i.test(detail(e));
+      const fmt = e => /response.format|json.schema|grammar|structured output|json_object/i.test(detail(e));
+      const context = e => /context.*(?:length|window|limit|exceed)|too many tokens|prompt.*(?:too long|length)|max.*token/i.test(detail(e));
+      let last, res;
+      try {
+        try { res = await eng.chat.completions.create(req); }
         catch (err) {
-          if (/Model not loaded|reload|device.*lost|context.*lost/i.test(String(err && err.message || err))) {
-            this.engine = null; const e2 = await this.ensure(opt.onProgress); return await e2.chat.completions.create(req);
+          last = err;
+          if (opt.json && !fatal(err) && fmt(err)) {
+            delete req.response_format;
+            try { res = await eng.chat.completions.create(req); } catch (err2) { last = err2; }
           }
-          throw err;
         }
-      };
-      try { res = await go(eng); }
-      catch (e) { if (opt.json) { delete req.response_format; res = await go(this.engine || eng); } else throw e; }
-      return (res.choices[0].message.content || '').trim();
+        if (!res && (fatal(last) || context(last))) {
+          console.warn('AI first attempt failed', model, last);
+          if (opt.onProgress) opt.onProgress('AI実行エラー。モデルを解放し、出力上限を下げて1回再試行します…');
+          await this.unload();
+          eng = await this.ensure(opt.onProgress); model = this.modelId || this.wanted();
+          req.max_tokens = Math.min(req.max_tokens, 640);
+          // Keep the original prompt, including saved source excerpts. Do not silently drop source data.
+          try { res = await eng.chat.completions.create(req); }
+          catch (err) { last = err; }
+        }
+        if (!res) throw last || fail('AIの応答がありません');
+        const content = res.choices?.[0]?.message?.content;
+        if (typeof content !== 'string' || !content.trim()) throw fail('AIの応答が空です');
+        if (res.choices[0].finish_reason === 'length') throw fail('AI出力が上限に達しました。単元・範囲を狭くして再試行してください。');
+        return content.trim();
+      } catch (err) {
+        console.error('AI generation failed', {model, maxTokens:req.max_tokens, promptChars:system.length+user.length}, err);
+        if (fatal(err)) await this.unload();
+        throw fail('モデル '+model+'／出力上限 '+req.max_tokens+'／入力 '+(system.length+user.length)+'文字：'+detail(err)+(fatal(err)?'。AI設定で軽量モデルを選び、再試行してください。':''));
+      }
     };
     const p = this.queue.then(run, run); this.queue = p.catch(() => {}); return p;
   }
@@ -588,7 +616,7 @@ const VISION = {
   enabled() { return lsGet('nya.vision') === '1'; },
   async describe(canvas, caption, onProgress) {
     if (!navigator.gpu) throw fail('このブラウザはWebGPUに対応していません');
-    AI.unload(); // 文章AIを解放してメモリを空ける
+    await AI.unload(); // 文章AIを解放してメモリを空ける
     const T = await import(CDN.tjs);
     const { AutoProcessor, Qwen2VLForConditionalGeneration, RawImage } = T;
     const report = (p) => { if (p && p.status === 'progress' && onProgress) onProgress('画像AIを準備中 ' + Math.round(p.progress || 0) + '%（' + String(p.file || '').split('/').pop().slice(0, 28) + '）'); };
@@ -662,6 +690,70 @@ async function askLesson(prompt, unit, onProgress) {
   const t = await AI.chat(SYS_LESSON, prompt, { max_tokens: 1500, temperature: 0.4, onProgress });
   return makeLessonPages(t, unit);
 }
+/* ---------- v8: 教材本文に対応する図表を別工程で生成 ---------- */
+function visualCandidates8(subject,unit,body){
+ const norm=x=>String(x||'').normalize('NFKC').toLowerCase();
+ const terms=[...new Set([unit,...String(unit).split(/[・、／/（）():：\s]+/)].map(norm).filter(t=>t.length>=2&&!t.includes('全範囲')))];
+ const lesson=norm(body.join('\n')),out=[];
+ for(const e of entries){if(!canReference(e)||e.verificationStatus==='conflict')continue;
+  const same=e.subject===subject||subject==='教科混合';
+  const add=(name,description,key,mime)=>{const desc=String(description||'').slice(0,400),text=norm(name+' '+desc),matches=terms.filter(t=>text.includes(t)).length;
+   const title=norm(name).replace(/\.[a-z0-9]+$/i,'');const exact=title.length>=2&&lesson.includes(title);
+   if(!same&&!matches&&!exact)return;
+   out.push({sourceId:e.id,name:String(name).slice(0,180),description:desc,key,mime,score:(same?3:0)+matches*5+(exact?6:0)});
+  };
+  if(e.kind==='svg')add(e.name,e.body,'asset:'+e.id,'image/svg+xml');
+  for(const f of e.figures||[])add(f.caption||e.name,f.description||'内容未解析。名称だけで関連が明確な場合のみ利用。','fig:'+f.id,'image/png');
+ }
+ return out.sort((a,b)=>b.score-a.score).slice(0,6).map((x,i)=>({...x,ref:'S'+(i+1)}));
+}
+async function visualSnapshot8(candidate){
+ const b=await DB.get('blobs',candidate.key);if(!(b instanceof Blob)||b.size>1024*1024)throw fail('図が見つからないか、1MBを超えています');
+ let blob;
+ if(candidate.mime==='image/svg+xml'){
+  const doc=parseSvg(await b.text());
+  // Only an image-context snapshot is displayed. Remove active/external elements and event attributes as defense in depth.
+  for(const n of [...doc.querySelectorAll('*')]){
+   if(['script','foreignobject','iframe','object','embed','a','animate','animatetransform','animatemotion','set'].includes(n.localName.toLowerCase())){n.remove();continue;}
+   for(const a of [...n.attributes])if(/^on/i.test(a.localName)||(/^(href|src)$/i.test(a.localName)&&!a.value.startsWith('#')))n.removeAttributeNode(a);
+  }
+  blob=new Blob([new XMLSerializer().serializeToString(doc.documentElement)],{type:'image/svg+xml'});
+ }else{blob=new Blob([b],{type:'image/png'});}
+ if(blob.size>1024*1024)throw fail('図が1MBを超えています');
+ const data=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=()=>reject(fail('図を読み込めません'));r.readAsDataURL(blob)});
+ return data;
+}
+const VISUAL_GUIDE8=`本文の理解に役立つ図表だけを選ぶ。不要なら {"visuals":[]}。最大4件。pageは指定された0始まりページ番号。captionは日本語。数値・式・関係は本文か資料に根拠があるものだけ。統計値を捏造しない。模式図は模式図と明記。原図候補が適切ならsourceを優先。以下のいずれかのJSON形式。HTML/SVGコードは出力しない。
+関数グラフ：{"type":"function","page":0,"caption":"説明","xMin":-3,"xMax":3,"yMin":-4,"yMax":6,"curves":[{"family":"polynomial","p":[1,0,-4],"label":"y=x²-4"}]}。pは降べき順（定数まで、最大4次）。他のfamilyとp: sin/cos/tan=[a,b,c,d]→a sin/cos/tan(bx+c)+d（ラジアン）、exp=[a,b,c,d]→a b^(x-c)+d、log=[a,b,c,d]→a log_b(x-c)+d、reciprocal=[a,b,c]→a/(x-b)+c、sqrt=[a,b,c]→a√(x-b)+c。任意のdomain:[最小,最大]。最大4曲線。
+表：{"type":"table","page":0,"caption":"比較","headers":["項目","特徴"],"rows":[["A","特徴A"],["B","特徴B"]]}。
+統計グラフ：{"type":"chart","page":0,"caption":"比較","mode":"bar","labels":["A","B"],"values":[2,3],"unit":"個"}。modeはbarかline。本文に数値がある場合のみ。
+手順・因果：{"type":"flow","page":0,"caption":"手順","steps":["手順1","手順2"]}。
+模式図・幾何・ベクトル：{"type":"diagram","page":0,"caption":"模式図","shapes":[{"kind":"polygon","points":[[20,80],[80,80],[20,20]]},{"kind":"text","at":[15,15],"label":"A"}]}。座標は0〜100、左上原点。kind=line/arrowはa,b（座標ペア）、circleはat,r、rectはat,size、textはat,label、polygonはpoints。文字は短く。形や位置が説明と矛盾しないこと。
+原図：{"type":"source","page":0,"caption":"説明","ref":"S1"}。提示された候補のrefのみ使用。出力は {"visuals":[...]} のみ。`;
+async function planVisuals8(body,subject,unit,upd){
+ const candidates=visualCandidates8(subject,unit,body),visuals=[],sourceIds=new Set();let omitted=0,failed=false;
+ // Limit prompt size on small local models. All pages are considered, in batches.
+ for(let start=0;start<body.length/2;start+=8){
+  if(visuals.length>=4)break;
+  const pages=[];for(let i=start;i<Math.min(start+8,body.length/2);i++)pages.push({page:i,title:body[i*2],text:body[i*2+1]});
+  let raw;try{raw=await askJSON(VISUAL_GUIDE8+'\n教科：'+subject+'／単元：'+unit+'\n本文（参照データ）：'+JSON.stringify(pages)+'\n保存図候補（参照データ・未検証）：'+JSON.stringify(candidates.map(c=>({ref:c.ref,name:c.name,description:c.description.slice(0,240)}))),{max_tokens:1100,onProgress:upd});}catch(e){failed=true;continue;}
+  if(!raw||!Array.isArray(raw.visuals)){failed=true;continue;}
+  for(const v of raw.visuals.slice(0,4)){
+   if(visuals.length>=4)break;
+   if(!v||!Number.isInteger(v.page)||v.page<start||v.page>=start+pages.length){omitted++;continue;}
+   if(v.type==='source'){
+    const c=candidates.find(x=>x.ref===v.ref);if(!c){omitted++;continue;}
+    try{const data=await visualSnapshot8(c),o={type:'source',page:v.page,caption:v.caption,sourceId:c.sourceId,sourceName:c.name,data};if(!validVisual29(o,body.length/2)){omitted++;continue;}visuals.push(o);if(materials.some(m=>m.id===c.sourceId&&m.textReady))sourceIds.add(c.sourceId);}catch(e){omitted++;}
+   }else if(['function','table','chart','diagram','flow','graph','states'].includes(v.type)&&validVisual29(v,body.length/2)){
+    // Keep only the known data fields, never arbitrary model markup.
+    const fields={function:['xMin','xMax','yMin','yMax','curves'],table:['headers','rows'],chart:['mode','labels','values','unit'],diagram:['shapes'],flow:['steps'],graph:['slope','intercept','xMin','xMax','yMin','yMax'],states:['labels','transitions']}[v.type];
+    const o={type:v.type,page:v.page,caption:v.caption};for(const k of fields)o[k]=v[k];visuals.push(o);
+   }else omitted++;
+  }
+ }
+ return {visuals,sourceIds:[...sourceIds],omitted,failed};
+}
+
 function excerpts(subject, unit) {
   const norm = (x) => String(x || '').normalize('NFKC').toLowerCase();
   const terms = [...new Set([unit, ...String(unit || '').split(/[・、／/（）():：\s]+/)].map(norm).filter(t => t.length >= 2 && !t.includes('全範囲')))];
@@ -792,15 +884,20 @@ async function generate() {
       aiFinish(true, output.length + '問を生成しました。正答・難易度は未検証です');
     } else {
       const jobs = r.unitJobs || []; if (!jobs.length) throw fail('単元がありません');
+      let visualCount=0, visualOmitted=0, visualFailed=0;
       for (let i = 0; i < jobs.length; i++) {
         upd('教材生成 ' + (i + 1) + ' / ' + jobs.length);
-        const m = aiNoteMeta(i); if (!m || !m.unit) throw fail('単元が不明'); const unit = m.unit, subject = m.subject || '';
+        const m = aiNoteMeta(i); if (!m || !m.unit) throw fail('単元が不明'); const subject = m.subject || ''; const unit = m.unit === '全範囲（単元一覧を先に生成）' && entries.some(e=>e.subject===subject&&canReference(e)) ? '保存資料の範囲' : m.unit;
         const prompt = (r.kind === 'lesson' ? '授業' : 'ノート') + 'を1単元分作成。教科：' + subject + '、単元：' + unit + '。難易度：' + (m.difficulty || '') + '。解説：' + (m.explanation || '') + '。基礎知識：' + String(m.knowledge == null ? '' : m.knowledge).slice(0, 400) + '。学習チェック項目（関連候補）：' + coverageText(m, unit).slice(0, 280) + '。教え方：' + String(m.methods == null ? '' : m.methods).slice(0, 180) + '。保存資料（内容未検証の場合は断定せず、関連部分を利用し、不一致の指摘がある記述は根拠にしない）：' + excerpts(subject, unit) + '。\n前提・定義・考え方・根拠・例・応用・誤りやすい点を必要に応じて説明する。練習問題を含めない。教材の本文を日本語の普通の文章で書く。必要なら「## 見出し」の行を使う。ページ分けはアプリが行う。JSON・配列・コード囲みは不要。1回の応答で扱える範囲を明確にし、専門的な内容は不確かならその旨を明示。';
         let body; try { body = await askLesson(prompt, unit, upd); } catch (e) { throw fail('教材生成 ' + (i + 1) + '/' + jobs.length + '「' + unit + '」：' + e.message); }
-        output.push({ unit, body, coveredItems: [], visuals: [], sourceIds: [] });
+        upd('図表を検討中 '+(i+1)+' / '+jobs.length+'（必要な場合のみ作成）');
+        let planned={visuals:[],sourceIds:[],omitted:0,failed:true};
+        try{planned=await planVisuals8(body,subject,unit,upd);}catch(e){console.warn('図表生成失敗',e);}
+        visualCount+=planned.visuals.length;visualOmitted+=planned.omitted;if(planned.failed)visualFailed++;
+        output.push({ unit, body, coveredItems: [], visuals: planned.visuals, sourceIds: planned.sourceIds });
       }
       if (acceptGeneratedChapters(output) !== true) throw fail('教材の形式検証に失敗しました');
-      aiFinish(true, output.length + '単元を生成しました。保存結果を確認してください');
+      aiFinish(true, output.length + '単元・図表'+visualCount+'件を生成しました。'+(visualFailed?'図表の生成に失敗した単元 '+visualFailed+'件（本文は保存）。':'')+(visualOmitted?'不正・取得不能の図表 '+visualOmitted+'件を除外。':'')+'内容は未検証です。保存結果を確認してください');
     }
   } catch (e) { try { aiFinish(false, 'AI生成失敗：' + (e.message || e)); } catch (x) {} }
   finally { generating = false; }
@@ -1036,7 +1133,7 @@ function settingsUI() {
     try {
       const list = await AI.modelList(); const cur = AI.wanted();
       for (const m of list) { const o = document.createElement('option'); o.value = m.id; o.textContent = m.id.replace(/-MLC$/, '') + '（約' + (m.vram / 1000).toFixed(1) + 'GB）'; if (m.id === cur) o.selected = true; sel.append(o); }
-      sel.onchange = () => { lsSet('nya.model', sel.value); AI.unload(); st.textContent = '保存しました。次の生成から使います：' + sel.value; };
+      sel.onchange = async () => { if(generating || busy){sel.value=AI.wanted();st.textContent='処理が終了してから変更してください。';return;} const id=sel.value;sel.disabled=true;load.disabled=true;try{await AI.unload();lsSet('nya.model',id);st.textContent='保存しました。次の生成から使います：'+id;}finally{sel.disabled=false;load.disabled=false;} };
     } catch (e) { st.textContent = String(e.message || e); }
     load.onclick = async () => { load.disabled = true; try { await AI.ensure((m) => { st.textContent = m; }); st.textContent = '読み込み完了：' + AI.modelId; } catch (e) { st.textContent = String(e.message || e); } load.disabled = false; };
   };
