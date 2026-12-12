@@ -47,7 +47,7 @@ function b64(buf) {
 }
 
 /* ---------- IndexedDB ---------- */
-const DB = {
+const RawDB = {
   db: null,
   open() {
     if (this.db) return Promise.resolve(this.db);
@@ -74,6 +74,84 @@ const DB = {
   all(store) { return this.tx(store, 'readonly', (s) => s.getAll()); },
   keys(store) { return this.tx(store, 'readonly', (s) => s.getAllKeys()); }
 };
+
+/* ---------- OPFS: file contents; IndexedDB: durable file pointers and small records ---------- */
+const FILE_MARK = 'nya-opfs-v1';
+const isFileRef = v => !!v && v.__nyaFile === FILE_MARK && typeof v.file === 'string';
+const inFile = (store, key) => store === 'blobs' || store === 'entries' || (store === 'kv' && key === 'notes');
+let fileRoot = null, storageMode = 'indexeddb', migrationFailures = 0;
+const serial = new Map();
+function locked(store, key, fn) {
+  const name = 'nya-file-' + store + ':' + String(key);
+  if (navigator.locks && navigator.locks.request) return navigator.locks.request(name, fn);
+  const tail = serial.get(name) || Promise.resolve();
+  const work = tail.catch(() => {}).then(fn);
+  serial.set(name, work);
+  work.finally(() => { if (serial.get(name) === work) serial.delete(name); }).catch(() => {});
+  return work;
+}
+async function removeFile(ref) {
+  if (fileRoot && isFileRef(ref)) { try { await fileRoot.removeEntry(ref.file); } catch (_) {} }
+}
+async function readRef(ref) {
+  if (!fileRoot) throw fail('OPFSにアクセスできません。既存資料は上書きしません。');
+  const f = await (await fileRoot.getFileHandle(ref.file)).getFile();
+  if (f.size !== ref.size) throw fail('保存ファイルのサイズが一致しません：' + ref.file);
+  if (ref.encoding === 'json') return JSON.parse(await f.text());
+  return f.slice(0, f.size, ref.type || '');
+}
+async function writeFile(store, key, val, old) {
+  // New immutable file first; publish the pointer only after the file has closed successfully.
+  const blob = val instanceof Blob ? val : new Blob([JSON.stringify(val)], {type:'application/json'});
+  const name = uuid() + (val instanceof Blob ? '.bin' : '.json');
+  const ref = {__nyaFile:FILE_MARK, file:name, size:blob.size, type:blob.type, encoding:val instanceof Blob?'blob':'json'};
+  let writer;
+  try {
+    const h = await fileRoot.getFileHandle(name,{create:true});
+    writer = await h.createWritable(); await writer.write(blob); await writer.close(); writer = null;
+    const check = await h.getFile(); if (check.size !== blob.size) throw fail('ファイル保存の確認に失敗しました');
+    await RawDB.put(store,key,ref);
+  } catch (e) {
+    if (writer) try { await writer.abort(); } catch (_) {}
+    await removeFile(ref); throw e;
+  }
+  await removeFile(old);
+}
+const DB = {
+  async get(store,key) { return locked(store,key,async()=>{ const v=await RawDB.get(store,key); return isFileRef(v)?readRef(v):v; }); },
+  async put(store,key,val) { return locked(store,key,async()=>{
+    const old=await RawDB.get(store,key);
+    if (inFile(store,key) && fileRoot) return writeFile(store,key,val,old);
+    if (isFileRef(old)) throw fail('OPFSにアクセスできないため、既存ファイルを上書きしません。');
+    return RawDB.put(store,key,val);
+  }); },
+  async del(store,key) { return locked(store,key,async()=>{const old=await RawDB.get(store,key); if(isFileRef(old)&&!fileRoot)throw fail('OPFSにアクセスできません');await RawDB.del(store,key);await removeFile(old);}); },
+  keys(store) { return RawDB.keys(store); },
+  async all(store) { const out=[];for(const key of await this.keys(store)){const v=await this.get(store,key);if(v!==undefined)out.push(v);}return out; },
+  async size(store) { let n=0;for(const key of await this.keys(store)){const v=await RawDB.get(store,key);n+=isFileRef(v)?v.size:v instanceof Blob?v.size:v===undefined?0:new Blob([JSON.stringify(v)]).size;}return n; },
+  async init() {
+    await RawDB.open();
+    try {
+      if (!navigator.storage || !navigator.storage.getDirectory) throw fail('OPFS非対応');
+      const root=await navigator.storage.getDirectory();
+      fileRoot=await root.getDirectoryHandle('nya-study-files-v1',{create:true});
+      // Probe writable support (some WebKit versions expose OPFS without all write methods).
+      const probe=await fileRoot.getFileHandle('probe-'+uuid(),{create:true});
+      try { const w=await probe.createWritable();await w.write('ok');await w.close(); } finally {try{await fileRoot.removeEntry(probe.name);}catch(_){} }
+      storageMode='opfs';
+    } catch(e) { fileRoot=null;storageMode='indexeddb'; }
+    if (!fileRoot) {
+      for(const store of ['entries','blobs','kv'])for(const key of await RawDB.keys(store))if(isFileRef(await RawDB.get(store,key)))throw fail('以前のOPFS保存領域を開けません。データ保護のため保存を停止しました。');
+      return;
+    }
+    // Restartable migration; no old data deleted before a successful file write and pointer commit.
+    migrationFailures=0;
+    for(const store of ['entries','blobs','kv'])for(const key of await RawDB.keys(store))if(inFile(store,key)){
+      await locked(store,key,async()=>{const old=await RawDB.get(store,key);if(old===undefined||isFileRef(old))return;try{await writeFile(store,key,old,undefined);}catch(e){migrationFailures++;}});
+    }
+  }
+};
+let storageReady = false;
 
 /* ---------- 状態 ---------- */
 let entries = [];
@@ -299,6 +377,7 @@ function ocrExtract(before, after, ocrPages, isPDF) {
 async function addMaterial(name, subject, kind, blob) {
   const id = uuid(); const safe = String(name).replace(/\//g, '_').slice(0, 160);
   await DB.put('blobs', 'asset:' + id, blob);
+  let entrySaved=false;
   try {
     const rec = await recognize(blob, kind, (m) => say(m));
     const buf = await blob.arrayBuffer();
@@ -307,8 +386,8 @@ async function addMaterial(name, subject, kind, blob) {
       textReady: !!rec.body.trim(), extraction: rec.method, relativePath: 'asset:' + id,
       sha256: await sha256Hex(buf), pageInfo: rec.info, reviewed: false, figures: []
     };
-    await storeEntry(item); await loadEntries(); return item;
-  } catch (e) { await DB.del('blobs', 'asset:' + id); throw e; }
+    await storeEntry(item); entrySaved=true; await loadEntries(); return item;
+  } catch (e) { if(!entrySaved)await DB.del('blobs', 'asset:' + id); throw e; }
 }
 async function sameBytesExist(subject, blob) {
   const hash = await sha256Hex(await blob.arrayBuffer());
@@ -755,6 +834,7 @@ async function keyboardAction(action) {
 async function saveJSON(key, obj) { await DB.put('kv', key, obj); }
 
 async function handle(action) {
+  if (!storageReady) { const msg='保存領域を準備中、または読み込みに失敗しました。再起動してください。'; if(action==='record')finishSave(false);else if(action==='notes')finishNotes(false,null,msg);else if(action==='generate')aiFinish(false,msg);else if(action==='keyboardconvert'||action==='keyboardpaste')return keyboardAction(action);else finishMaterial(false,msg,materials);return; }
   if (action === 'keyboardconvert' || action === 'keyboardpaste') return keyboardAction(action);
   if (action === 'generate') {
     if (!generating && !busy) return generate();
@@ -775,14 +855,15 @@ async function handle(action) {
   }
   // ---- ファイル選択が必要な操作は、await の前にダイアログを開く（iPadの制限対策）
   let filesPromise = null;
-  if (action === 'knowledge') filesPromise = pickFiles('.json,application/json', false);
+  if (action === 'restorebackup') filesPromise = pickFiles('.json,application/json', false);
+  else if (action === 'knowledge') filesPromise = pickFiles('.json,application/json', false);
   else if (action === 'import') filesPromise = pickFiles('.pdf,.txt,.md,.csv,.svg,image/*,image/svg+xml,application/pdf,text/plain', true);
   if (busy) { finishMaterial(false, '知識データの処理中です。もう一度操作してください', materials); return; }
   busy = true;
   let ok = true, info = '完了しました', preview = null;
   try {
     switch (action) {
-      case 'knowledgefolder': throw fail('Web版では知識フォルダーの共有は使えません（このブラウザ内に保存されます）。');
+      case 'knowledgefolder': throw fail('Web版は端末の専用保存領域を自動使用します。ファイルアプリ内の任意フォルダは継続参照できません。');
       case 'refreshknowledge': await loadEntries(); info = '知識データを更新しました'; break;
       case 'knowledge': {
         const files = await filesPromise; if (!files.length) { info = '選択を取り消しました'; break; }
@@ -883,18 +964,43 @@ async function handle(action) {
         await loadEntries(); break;
       }
       case 'capacity': {
-        let bytes = 0; for (const b of await DB.all('blobs')) bytes += b.size || 0;
-        for (const e of entries) bytes += JSON.stringify(e).length;
-        bytes += JSON.stringify(await DB.get('kv', 'record') || {}).length + JSON.stringify(await DB.get('kv', 'notes') || {}).length;
-        let quota = ''; try { const s = await navigator.storage.estimate(); quota = '／ブラウザの上限 約' + (s.quota / 1048576 | 0) + ' MB'; } catch (e) {}
-        info = '合計 約' + (bytes / 1048576).toFixed(2) + ' MB' + quota; alert(info); break;
+        const bytes = await DB.size('blobs') + await DB.size('entries') + await DB.size('kv');
+        let detail = ''; try { const s = await navigator.storage.estimate(); detail = '\nWebアプリ全体（AIモデル等含む）：約' + ((s.usage||0)/1048576).toFixed(1) + ' MB／推定上限 約' + ((s.quota||0)/1048576).toFixed(1) + ' MB'; } catch (e) {}
+        let persistent='未確認';try{if(navigator.storage.persisted)persistent=(await navigator.storage.persisted())?'許可済み':'未許可';}catch(_){}
+        info = '教材・記録 約' + (bytes / 1048576).toFixed(2) + ' MB\n保存方式：' + storageMode + '／永続化：' + persistent + detail; alert(info); break;
       }
-      case 'backup': {
-        const snap = JSON.parse(getBackupSnapshot()); const originals = []; let bytes = 0;
-        for (const e of entries) { const b = await DB.get('blobs', 'asset:' + e.id); if (!b) continue; const buf = await b.arrayBuffer(); bytes += buf.byteLength; if (bytes > 64 * 1048576) throw fail('今回のバックアップ上限は64MBです'); originals.push({ id: e.id, name: e.name, base64: b64(buf) }); }
-        const figures = []; for (const e of entries) for (const f of e.figures || []) { const b = await DB.get('blobs', 'fig:' + f.id); if (b) figures.push({ id: f.id, base64: b64(await b.arrayBuffer()) }); }
-        const out = { format: 'study-backup', version: 1, record: snap.record || null, notes: snap.notes || null, entries, originals, figures, savedAt: nowISO() };
-        download('Study-backup-' + new Date().toISOString().slice(0, 10) + '.json', new Blob([JSON.stringify(out)], { type: 'application/json' })); info = 'バックアップを書き出しました'; break;
+      case 'backup': case 'backupmaterial': {
+        const single=action==='backupmaterial';
+        const list=single?entries.filter(e=>e.id===getPreviewId()):entries;
+        if(single&&!list.length)throw fail('資料が見つかりません');
+        const snap=single?{}:JSON.parse(getBackupSnapshot()); const originals=[],figures=[];let bytes=0;
+        async function pack(key,id,name,arr){const b=await DB.get('blobs',key);if(!b)throw fail('原本または図が見つかりません：'+name);bytes+=b.size;if(bytes>64*1048576)throw fail('一回の原本・図の書き出し上限は64MBです。資料ごとのバックアップを使用してください。');arr.push({id,name,type:b.type,base64:b64(await b.arrayBuffer())});}
+        for(const e of list){await pack('asset:'+e.id,e.id,e.name,originals);for(const f of e.figures||[])await pack('fig:'+f.id,f.id,f.caption||'図',figures);}
+        const out={format:'study-backup',version:1,record:snap.record||null,notes:snap.notes||null,entries:list,originals,figures,savedAt:nowISO()};
+        download('Study-backup-'+(single?list[0].id+'-':'')+new Date().toISOString().slice(0,10)+'.json',new Blob([JSON.stringify(out)],{type:'application/json'}));info='バックアップを書き出しました。ファイルアプリに保存してください。';break;
+      }
+      case 'restorebackup': {
+        const files=await filesPromise;if(!files.length){info='選択を取り消しました';break;}
+        const b=JSON.parse(await files[0].text());
+        if(!b||b.format!=='study-backup'||b.version!==1||!Array.isArray(b.entries)||!Array.isArray(b.originals)||!Array.isArray(b.figures))throw fail('バックアップ形式が不正です');
+        if(b.record&&(b.record.version!==1||!Array.isArray(b.record.history)))throw fail('学習記録の形式が不正です');
+        if(b.notes&&(b.notes.version!==1||!Array.isArray(b.notes.notes)||!Array.isArray(b.notes.folders)))throw fail('ノート形式が不正です');
+        const orig=new Map(b.originals.map(x=>[x.id,x])),figs=new Map(b.figures.map(x=>[x.id,x]));
+        const validId=x=>typeof x==='string'&&/^[a-zA-Z0-9-]{1,128}$/.test(x);
+        const seen=new Set(),seenF=new Set();
+        function check(x){if(!x||typeof x.base64!=='string'||!(/^[A-Za-z0-9+/]*={0,2}$/.test(x.base64))||x.base64.length%4!==0)throw fail('原本または図のデータが不正です');}
+        for(const e of b.entries){if(!e||e.format!=='NyaStudySource'||!validId(e.id)||seen.has(e.id)||typeof e.body!=='string'||typeof e.name!=='string'||typeof e.subject!=='string'||!['pdf','text','svg','image'].includes(e.kind)||!Array.isArray(e.figures||[]))throw fail('資料形式が不正です');seen.add(e.id);check(orig.get(e.id));for(const f of e.figures||[]){if(!f||!validId(f.id)||seenF.has(f.id))throw fail('図IDが不正です');seenF.add(f.id);check(figs.get(f.id));}}
+        const oldR=await DB.get('kv','record'),oldN=await DB.get('kv','notes');
+        const savedIds=new Set(await DB.keys('entries')),savedBlobs=new Set(await DB.keys('blobs'));
+        if(!confirm('バックアップを復元します。既存IDの資料・原本・学習記録・ノートは上書きしません。よろしいですか？')){info='復元を取り消しました';break;}
+        function unpack(x,type){const raw=atob(x.base64),u=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)u[i]=raw.charCodeAt(i);return new Blob([u],{type:x.type||type||''});}
+        let count=0,skip=0;
+        for(const e of b.entries){const keys=['asset:'+e.id,...(e.figures||[]).map(f=>'fig:'+f.id)];if(savedIds.has(e.id)||keys.some(k=>savedBlobs.has(k))){skip++;continue;}
+          const written=[];try{await DB.put('blobs',keys[0],unpack(orig.get(e.id),e.kind==='svg'?'image/svg+xml':e.kind==='pdf'?'application/pdf':e.kind==='text'?'text/plain':''));written.push(keys[0]);for(const f of e.figures||[]){const k='fig:'+f.id;await DB.put('blobs',k,unpack(figs.get(f.id),'image/png'));written.push(k);}await storeEntry({...e,relativePath:keys[0]});count++;}catch(err){for(const k of written)try{await DB.del('blobs',k);}catch(_){};await loadEntries();throw err;}
+        }
+        if(b.record&&!oldR){await saveJSON('record',b.record);restoreRecord(b.record);}
+        if(b.notes&&!oldN){await saveJSON('notes',b.notes);setNoteLibrary(b.notes);}
+        await loadEntries();info='資料 '+count+' 件を復元、既存 '+skip+' 件をスキップしました。'+(b.record&&oldR||b.notes&&oldN?' 既存の記録・ノートは保持しました。':'');break;
       }
       default: throw fail('未対応の操作です');
     }
@@ -941,10 +1047,12 @@ function settingsUI() {
 async function init() {
   try {
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    await DB.init();
     await loadEntries();
     const record = (await DB.get('kv', 'record')) || null; const notes = (await DB.get('kv', 'notes')) || null;
     restoreRecord(record); setMaterials(materials); if (notes) setNoteLibrary(notes);
-    setKnowledgeLocation('このブラウザ内の知識', '資料・ノートはこのiPadのSafari内に保存されます。定期的にバックアップを書き出してください。');
+    storageReady = true;
+    setKnowledgeLocation(storageMode==='opfs'?'この端末のWebアプリ専用ファイル領域（OPFS）':'従来のIndexedDB', (migrationFailures?'移行できなかった '+migrationFailures+' 件は元の保存領域に保持しています。 ':'') + (storageMode==='opfs'?'資料・原本・図・ノートは端末内の専用ファイルから読み込みます。':'この環境ではOPFSの書き込みを利用できません。従来方式で保存します。') + ' ファイルアプリとは別領域です。定期的にバックアップを書き出してください。');
   } catch (e) { alert('読み込み失敗。既存データの上書きは停止します。\n' + (e.message || e)); }
   settingsUI();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
