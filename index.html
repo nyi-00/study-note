@@ -121,7 +121,8 @@ function buildGenerationRequest(kind,subject,range,difficulty='auto',explanation
 }
 let pendingGeneration=null, aiBusy=false, aiProgress='';
 function nativeAction(action){window.webkit.messageHandlers.study.postMessage(action)}
-function launchAI(){if(!builtIn.length){toast("標準知識データを先に読み込んでください");return}if(aiBusy||saving||noteBusy||materialBusy)return;aiBusy=true;aiProgress='AI生成中…';render();nativeAction('generate')}
+function hasGenerationKnowledge(subject){return builtIn.length>0||materials.some(x=>x.referenceReady===true&&(subject==='教科混合'||x.subject===subject))}
+function launchAI(){if(!hasGenerationKnowledge(pendingGeneration?.subject||state.scope)){toast("標準知識または本文取得済みの資料を読み込んでください");return}if(aiBusy||saving||noteBusy||materialBusy)return;aiBusy=true;aiProgress='AI生成中…';render();nativeAction('generate')}
 function aiUpdate(message){aiProgress=message;const n=document.getElementById('aiProgress');if(n)n.textContent=message;}
 function aiFinish(ok,message){aiBusy=false;aiProgress='';render();toast(message);if(!ok){const n=el('section');n.append(el('p',message,'bad'));$('root').prepend(n)}}
 function aiQuestionMeta(i){const r=pendingGeneration,t=r?.plan?.topics[i];if(!t)return null;const meta=byTopic.get(t.id);return {id:t.id,unit:t.name,subject:meta?.subject||r.subject,knowledge:(r.curriculum.find(x=>x.subject===meta?.subject&&x.unit===t.name)?.knowledge||[]),difficulty:r.difficultyGuide,explanation:r.explanationGuide,methods:r.methods,review:r.plan.review,prior:r.studyHistory.filter(x=>x.topic===t.id).slice(-6)}}
@@ -246,7 +247,7 @@ function updateSourceViewport(){
 }
 window.addEventListener('resize',updateSourceViewport);window.visualViewport?.addEventListener('resize',updateSourceViewport);
 document.addEventListener('focusin',updateSourceViewport);document.addEventListener('focusout',()=>setTimeout(updateSourceViewport,100));
-function verificationLabel(item){return item.verificationStatus==='verified'?'内容検証済み・AI参照可':item.verificationStatus==='conflict'?'不一致・参照保留':item.verificationStatus==='pending'?'検証保留・AI参照外':'未検証・AI参照外'}
+function verificationLabel(item){if(item.referenceReady===false||item.textReady===false)return '本文未取得';return item.verificationStatus==='verified'?'内容検証済み・AI参照可':item.verificationStatus==='conflict'?'不一致の指摘あり・要注意':item.reviewed?'本文確認済み・AI参照可（内容未検証）':'AI参照可（本文・内容未確認）'}
 
 let manageId=null,manageDestination="",confirmRemove=false;
 function getMaterialDestination(){return manageDestination}
@@ -367,10 +368,10 @@ function renderSourceDetail(card){
  const d=textPreview,item=materials.find(x=>x.id===d.id);if(!item||item.subject!==materialSubject)return;const detail=el('section');detail.append(el('h3',d.name),el('p',d.reviewed?'確認・修正済み':d.extraction==='ocr'?'文字認識結果・未確認（数式・記号に注意）':'取得した本文','meta'));
  if(d.pageInfo?.length){const low=d.pageInfo.filter(p=>p.method==='ocr'&&p.lowConfidence>0),missing=d.pageInfo.filter(p=>p.method==='unread');detail.append(el('p','ページ数 '+d.pageInfo.length+' ／ 低信頼の認識があるページ：'+(low.map(p=>p.page).join('、')||'なし')+' ／ 本文未取得：'+(missing.map(p=>p.page).join('、')||'なし'),'meta'))}
  const edit=makeSourceEditor(detail);
- const save=button('本文を確定して内容検証',()=>{kbCommit();const value=kbValue();if(!value.trim()){toast('本文が空です');return}sourceDraft={id:d.id,body:value};kbClose();materialAction('reviewtext',d.id)});save.disabled=materialBusy;const original=button('原本を開く',()=>materialAction('preview',d.id),'secondary');original.disabled=materialBusy;detail.append(save,original);
- detail.append(el('h3','知識の内容検証'),el('p',verificationLabel(d),d.verificationStatus==='verified'?'good':'muted'));
+ const save=button('本文を確定して保存',()=>{kbCommit();const value=kbValue();if(!value.trim()){toast('本文が空です');return}sourceDraft={id:d.id,body:value};kbClose();materialAction('reviewtext',d.id)});save.disabled=materialBusy;const original=button('原本を開く',()=>materialAction('preview',d.id),'secondary');original.disabled=materialBusy;detail.append(save,original);
+ detail.append(el('h3','知識の内容検証（任意）'),el('p',verificationLabel(d),d.verificationStatus==='verified'?'good':'muted'));const verify=button('内容を検証する（AI）',()=>materialAction('verifymaterial',d.id),'secondary');verify.disabled=materialBusy||!d.reviewed;detail.append(verify);
  if(d.verificationReport){const report=d.verificationReport;detail.append(el('p',(report.checkedAt||'')+' '+(report.reason||''),'verifyReport'));for(const check of (report.checks||[])){detail.append(el('p',(check.status||'')+'：'+(check.reason||''),'verifyReport'));for(const evidence of (check.sources||[])){const a=el(evidence.url==='internal'?'span':'a',evidence.title||evidence.url);if(evidence.url!=='internal'){a.href=evidence.url;a.target='_blank';a.rel='noopener noreferrer'}detail.append(a,el('p',evidence.quote||'','meta'))}}}
- detail.append(el('p','確定後、内蔵知識・検算・ネットの根拠を照合します。ネット検索には教科と学習用キーワードのみ送信します。根拠不足・通信失敗・最新性未確認は参照保留です。','meta'));
+ detail.append(el('p','本文の保存にAIは不要です。保存した本文は教材生成時に参照します。内容検証は任意で、実行すると内蔵知識・検算・ネットの根拠を照合します。未検証の内容は正しさを保証しません。','meta'));
 
  if(item.kind!=='text'){const crop=button('図・数式を切り出す',()=>{cropMode=true;if(cropView){cropDraft={id:d.id,page:cropView.page,rect:null,caption:''};renderMaterials()}else openCrop(d.id,1)},'secondary');crop.disabled=materialBusy;detail.append(crop);if(!d.reviewed){const retry=button('本文を再認識',()=>{sourceDraft=null;materialAction('reocr',d.id)},'secondary');retry.disabled=materialBusy;detail.append(retry)}}
  if(d.figures?.length){const figs=el('div',undefined,'figureList');for(const fig of d.figures){const b=button(fig.caption+'（'+fig.page+'ページ）',()=>{cropView=null;cropDraft={id:d.id,figureId:fig.id};materialAction('previewfigure',d.id)},'secondary');b.disabled=materialBusy;figs.append(b)}detail.append(el('h3','保存した図'),figs)}
@@ -565,10 +566,10 @@ function renderGenerate(){const root=$('root');root.replaceChildren();const card
  const units=builtIn.filter(x=>x.subject===genSubject);
  const label=el('label','単元・範囲（任意）'),input=el('input');input.placeholder='未指定なら教科の全範囲（現在は収録済み範囲）';input.value=genTopic;input.disabled=noteBusy;label.append(input);f.append(label);
  if(units.length&&genKind!=='test'){const suggestions=el('div',undefined,'options');for(const u of units){const b=button(u.title,()=>{genTopic=u.title;input.value=u.title;updateAction()},'secondary');b.disabled=noteBusy;suggestions.append(b)}f.append(suggestions)}
- const ready=materials.filter(x=>x.verificationStatus==='verified').length;
- f.append(el('p','標準知識：'+builtIn.length+'単元（選択教科 '+units.length+'単元）／ 取り込み資料：'+materials.length+'件（内容検証済み '+ready+'件・未検証／保留 '+(materials.length-ready)+'件）。検証済みの資料だけAIが参照します。','meta'));const kb=button('標準知識データを読み込む',()=>{if(!aiBusy&&!saving&&!noteBusy&&!materialBusy)nativeAction('knowledge')},'secondary');kb.disabled=aiBusy||saving||noteBusy||materialBusy;f.append(el('p','知識フォルダー：'+knowledgeLocation,'meta'),knowledgeControls(),kb);if(knowledgeNotice)f.append(el('p',knowledgeNotice,'muted'));if(!builtIn.length)f.append(el('p','標準知識が未読み込みです。知識データZIPを解凍し、JSONを読み込んでください。','bad'));
+ const ready=materials.filter(x=>x.referenceReady===true).length;const verified=materials.filter(x=>x.verificationStatus==='verified').length;
+ f.append(el('p','標準知識：'+builtIn.length+'単元（選択教科 '+units.length+'単元）／ 取り込み資料：'+materials.length+'件（参照可能 '+ready+'件・内容検証済み '+verified+'件）。本文取得済み資料を参照し、未検証の内容は注意して扱います。','meta'));const kb=button('標準知識データを読み込む',()=>{if(!aiBusy&&!saving&&!noteBusy&&!materialBusy)nativeAction('knowledge')},'secondary');kb.disabled=aiBusy||saving||noteBusy||materialBusy;f.append(el('p','知識フォルダー：'+knowledgeLocation,'meta'),knowledgeControls(),kb);if(knowledgeNotice)f.append(el('p',knowledgeNotice,'muted'));if(!builtIn.length)f.append(el('p',hasGenerationKnowledge(genSubject)?'標準知識なし：保存した資料を参照します。':'標準知識または選択教科の本文取得済み資料を読み込んでください。','muted'));
  const status=el('p','','muted');const action=button('作成',()=>{});f.append(status,action);
- function updateAction(){const range=genTopic.trim();action.disabled=noteBusy||aiBusy||!builtIn.length;action.textContent=genKind==='test'?'テスト設定へ':'AIで'+(genKind==='lesson'?'授業':'ノート')+'を生成';action.onclick=()=>{if(genKind==='test'){startBankTest();return}prepareGeneration(genKind,genSubject,range,genDifficulty,genExplanation);launchAI()};status.textContent=(range?'指定単元：'+range:'教科の全範囲')+'。'+(genKind==='note'?'教科ごとに1冊にまとめます。':'')+' 生成内容は未検証です。'}
+ function updateAction(){const range=genTopic.trim();action.disabled=noteBusy||aiBusy||!hasGenerationKnowledge(genSubject);action.textContent=genKind==='test'?'テスト設定へ':'AIで'+(genKind==='lesson'?'授業':'ノート')+'を生成';action.onclick=()=>{if(genKind==='test'){startBankTest();return}prepareGeneration(genKind,genSubject,range,genDifficulty,genExplanation);launchAI()};status.textContent=(range?'指定単元：'+range:'教科の全範囲')+'。'+(genKind==='note'?'教科ごとに1冊にまとめます。':'')+' 生成内容は未検証です。'}
  input.oninput=()=>{genTopic=input.value;updateAction()};updateAction();
  f.append(el('p','AI用詳細チェック項目：'+coverageFor(genSubject).length+'件。学習指導要領との完全照合は未完了。端末内AIの制約により、今回は各単元の基礎解説から生成します。','meta'));
  if(noteBusy)f.append(el('p','保存中…','muted'));card.append(f);root.append(card);

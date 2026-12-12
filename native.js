@@ -82,6 +82,7 @@ let materials = [];
 let busy = false, generating = false;
 
 const isVerified = (v) => v.verificationStatus === 'verified' && v.verifiedDigest === verificationDigest(v) && v.reviewed === true;
+const canReference = (v) => !!(v && typeof v.body === 'string' && v.body.trim());
 const verificationDigest = (v) => textDigest((v.subject || '') + '\n' + (v.body || ''));
 
 async function loadEntries() {
@@ -95,7 +96,7 @@ async function loadEntries() {
   rebuildMaterials();
 }
 function rebuildMaterials() {
-  materials = entries.map((e) => { const c = { ...e }; delete c.body; delete c.originalOCRBody; delete c.ocrLearningBase; delete c.ocrCorrections; return c; })
+  materials = entries.map((e) => { const c = { ...e, referenceReady: canReference(e) }; delete c.body; delete c.originalOCRBody; delete c.ocrLearningBase; delete c.ocrCorrections; return c; })
     .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
 }
 async function storeEntry(item) {
@@ -317,7 +318,7 @@ async function sameBytesExist(subject, blob) {
 function sourcePreview(entry) {
   return {
     id: entry.id || '', name: entry.name || '資料', body: entry.body || '', extraction: entry.extraction || 'unread',
-    reviewed: entry.reviewed || false, pageInfo: entry.pageInfo || [], figures: entry.figures || [],
+    reviewed: entry.reviewed || false, referenceReady: canReference(entry), pageInfo: entry.pageInfo || [], figures: entry.figures || [],
     correctionCount: (entry.ocrCorrections || []).length, verificationStatus: entry.verificationStatus || 'unverified',
     verificationReport: entry.verificationReport || null
   };
@@ -583,21 +584,30 @@ async function askLesson(prompt, unit, onProgress) {
   return makeLessonPages(t, unit);
 }
 function excerpts(subject, unit) {
-  const terms = unit.split(/[・、／/（）：: ]/).filter((t) => t.length >= 2); const hits = [];
+  const norm = (x) => String(x || '').normalize('NFKC').toLowerCase();
+  const terms = [...new Set([unit, ...String(unit || '').split(/[・、／/（）():：\s]+/)].map(norm).filter(t => t.length >= 2 && !t.includes('全範囲')))];
+  const hits = [];
   for (const item of entries) {
-    if (!isVerified(item)) continue;
-    const body = item.body || ''; const figures = (item.figures || []).slice(0, 3).map((f) => f.caption).filter(Boolean).join('、'); const figDesc = (item.figures || []).filter((f) => f.description).slice(0, 2).map((f) => '図「' + (f.caption || '') + '」のAI読み取り（未確認）：' + f.description.slice(0, 160)).join(' ');
-    if (!body && !figures) continue;
-    const name = item.name || '資料', same = item.subject === subject; const pos = [];
-    for (const term of [unit, ...terms]) { if (!term) continue; const k = body.toLowerCase().indexOf(term.toLowerCase()); if (k >= 0) pos.push(k); }
-    const score = (same ? 2 : 0) + (pos.length ? 6 : 0) + ((name.includes(unit) || (unit && figures.includes(unit))) ? 3 : 0);
-    if (!score) continue;
-    const start = pos.length ? Math.max(0, pos[0] - 80) : 0; const snippet = body.slice(start, start + 240);
-    const method = item.reviewed ? '・利用者確認済み' : (item.extraction === 'ocr' ? '・OCR未検証' : '');
-    const extra = figDesc ? '（' + figDesc + '）' : (figures ? '（保存図の名称のみ：' + figures.slice(0, 100) + '。画像内容は未解析）' : '');
-    hits.push([score, '資料「' + name + method + '」：' + snippet + extra]);
+    if (!canReference(item)) continue;
+    const body = item.body, name = item.name || '資料', same = item.subject === subject || subject === '教科混合';
+    const titleScore = terms.filter(t => norm(name).includes(t)).length;
+    const figures = (item.figures || []).slice(0, 4).map(f => '図「' + (f.caption || '名称なし') + '」' + (f.description ? '：未確認の図説明 ' + f.description.slice(0, 240) : '：図の内容は未解析')).join(' / ');
+    // 全文を検索し、関連する部分を選ぶ。モデルのコンテキスト節約のため抜粋を渡す。
+    const chunks = [];
+    for (let start = 0; start < body.length; start += 480) {
+      const text = body.slice(start, start + 600), matches = terms.filter(t => norm(text).includes(t)).length;
+      if (!same && !titleScore && !matches && !terms.some(t => norm(figures).includes(t))) continue;
+      const score = (same ? 4 : 0) + titleScore * 4 + matches * 7 + (isVerified(item) ? 1 : 0) - (item.verificationStatus === 'conflict' ? 2 : 0);
+      chunks.push({ score, text, start });
+    }
+    chunks.sort((a,b) => b.score - a.score || a.start - b.start);
+    if (!chunks.length) continue;
+    const status = isVerified(item) ? '内容検証済み' : item.verificationStatus === 'conflict' ? '不一致の指摘あり・正しい根拠として扱わない' : item.reviewed ? '利用者が本文確認済み・知識の正しさは未検証' : '本文未確認・内容未検証';
+    const best = chunks[0];
+    hits.push({ score: best.score, text: '【資料：' + name + '／' + status + '】\n' + best.text + (figures ? '\n' + figures : '') });
+    if (chunks[1] && chunks[1].score > (same ? 4 : 0) && Math.abs(chunks[1].start - best.start) >= 480) hits.push({score: chunks[1].score - 1, text: '【同資料：' + name + '／' + status + '】\n' + chunks[1].text});
   }
-  return hits.sort((a, b) => b[0] - a[0]).slice(0, 3).map((x) => x[1]).join('\n');
+  return hits.sort((a,b) => b.score - a.score).slice(0, 3).map(x => x.text).join('\n\n').slice(0, 2600);
 }
 function coverageText(meta, unit) {
   if (!Array.isArray(meta.coverage)) return ''; const base = unit + String(meta.knowledge == null ? '' : meta.knowledge);
@@ -693,7 +703,7 @@ async function generate() {
         upd('問題生成 ' + (i + 1) + ' / ' + slots.length);
         const m = aiQuestionMeta(i); if (!m || !m.id) throw fail('単元が不明');
         const previous = output.map((o) => o.prompt).slice(-3).join(' / ');
-        const prompt = '1問だけ新規生成。教科：' + m.subject + '、単元：' + m.unit + '。難易度：' + (m.difficulty || '') + '。解説：' + (m.explanation || '') + '。基礎知識：' + String(m.knowledge == null ? '' : m.knowledge).slice(0, 320) + '。教え方：' + String(m.methods == null ? '' : m.methods).slice(0, 180) + '。既出（重複禁止）：' + previous.slice(0, 180) + '。参照候補：' + excerpts(m.subject || '', m.unit || '') + '。\nJSON形式：{"prompt":"問題文","solution":"正答、考え方、全途中過程、根拠と検算","rubric":"配点と部分点、別解の基準","kind":"choice か number か ink","options":["選択肢1","選択肢2"],"answer":正答}\nkind=choice のとき options は選択肢の配列、answer は正答の選択肢番号（0始まり）。kind=number のとき answer は数値のみ。kind=ink のとき options と answer は不要（記述・証明・図）。問題の条件は十分に。答えの誤りを検算する。';
+        const prompt = '1問だけ新規生成。教科：' + m.subject + '、単元：' + m.unit + '。難易度：' + (m.difficulty || '') + '。解説：' + (m.explanation || '') + '。基礎知識：' + String(m.knowledge == null ? '' : m.knowledge).slice(0, 320) + '。教え方：' + String(m.methods == null ? '' : m.methods).slice(0, 180) + '。既出（重複禁止）：' + previous.slice(0, 180) + '。保存資料（内容未検証の場合は断定せず、関連部分を利用し、不一致の指摘がある記述は根拠にしない）：' + excerpts(m.subject || '', m.unit || '') + '。\nJSON形式：{"prompt":"問題文","solution":"正答、考え方、全途中過程、根拠と検算","rubric":"配点と部分点、別解の基準","kind":"choice か number か ink","options":["選択肢1","選択肢2"],"answer":正答}\nkind=choice のとき options は選択肢の配列、answer は正答の選択肢番号（0始まり）。kind=number のとき answer は数値のみ。kind=ink のとき options と answer は不要（記述・証明・図）。問題の条件は十分に。答えの誤りを検算する。';
         let q = null, err = null;
         for (let t = 0; t < 2 && !q; t++) { try { const raw = await askJSON(prompt, { max_tokens: 900, onProgress: upd }); q = buildQuestion(raw, m.id, r.difficulty); if (output.some((o) => o.prompt === q.prompt)) { q = null; err = fail('問題文が重複しました'); } } catch (e) { err = e; } }
         if (!q) throw fail('問題生成 ' + (i + 1) + '/' + slots.length + '：' + (err ? err.message : '失敗'));
@@ -706,7 +716,7 @@ async function generate() {
       for (let i = 0; i < jobs.length; i++) {
         upd('教材生成 ' + (i + 1) + ' / ' + jobs.length);
         const m = aiNoteMeta(i); if (!m || !m.unit) throw fail('単元が不明'); const unit = m.unit, subject = m.subject || '';
-        const prompt = (r.kind === 'lesson' ? '授業' : 'ノート') + 'を1単元分作成。教科：' + subject + '、単元：' + unit + '。難易度：' + (m.difficulty || '') + '。解説：' + (m.explanation || '') + '。基礎知識：' + String(m.knowledge == null ? '' : m.knowledge).slice(0, 400) + '。学習チェック項目（関連候補）：' + coverageText(m, unit).slice(0, 280) + '。教え方：' + String(m.methods == null ? '' : m.methods).slice(0, 180) + '。参照候補：' + excerpts(subject, unit) + '。\n前提・定義・考え方・根拠・例・応用・誤りやすい点を必要に応じて説明する。練習問題を含めない。教材の本文を日本語の普通の文章で書く。必要なら「## 見出し」の行を使う。ページ分けはアプリが行う。JSON・配列・コード囲みは不要。1回の応答で扱える範囲を明確にし、専門的な内容は不確かならその旨を明示。';
+        const prompt = (r.kind === 'lesson' ? '授業' : 'ノート') + 'を1単元分作成。教科：' + subject + '、単元：' + unit + '。難易度：' + (m.difficulty || '') + '。解説：' + (m.explanation || '') + '。基礎知識：' + String(m.knowledge == null ? '' : m.knowledge).slice(0, 400) + '。学習チェック項目（関連候補）：' + coverageText(m, unit).slice(0, 280) + '。教え方：' + String(m.methods == null ? '' : m.methods).slice(0, 180) + '。保存資料（内容未検証の場合は断定せず、関連部分を利用し、不一致の指摘がある記述は根拠にしない）：' + excerpts(subject, unit) + '。\n前提・定義・考え方・根拠・例・応用・誤りやすい点を必要に応じて説明する。練習問題を含めない。教材の本文を日本語の普通の文章で書く。必要なら「## 見出し」の行を使う。ページ分けはアプリが行う。JSON・配列・コード囲みは不要。1回の応答で扱える範囲を明確にし、専門的な内容は不確かならその旨を明示。';
         let body; try { body = await askLesson(prompt, unit, upd); } catch (e) { throw fail('教材生成 ' + (i + 1) + '/' + jobs.length + '「' + unit + '」：' + e.message); }
         output.push({ unit, body, coveredItems: [], visuals: [], sourceIds: [] });
       }
@@ -829,10 +839,13 @@ async function handle(action) {
         entry.body = d.body; entry.textReady = true; entry.reviewed = true; entry.reviewedAt = nowISO();
         entry.verificationStatus = 'pending'; delete entry.verifiedDigest; delete entry.verificationReport;
         await storeEntry(entry); await loadEntries();
-        say('本文を保存しました。内容を検証中…');
-        let verified; try { verified = await verifyEntry(entry); } catch (e) { verified = { ...entry }; }
-        await storeEntry(verified); await loadEntries(); preview = sourcePreview(verified);
-        info = verified.verificationStatus === 'verified' ? '内容検証に通過しました。AIの参照対象に追加しました' : '本文を保存しました。内容の検証は保留または不一致です。詳細を確認してください'; break;
+        preview = sourcePreview(entry); info = '本文を保存しました。学習教材の参照対象になりました（内容未検証）'; break;
+      }
+      case 'verifymaterial': {
+        const id = getPreviewId(), entry = entries.find(e => e.id === id);
+        if (!canReference(entry) || !entry.reviewed) throw fail('先に本文を確認して保存してください');
+        const verified = await verifyEntry(entry); await storeEntry(verified); await loadEntries();
+        preview = sourcePreview(verified); info = '内容検証を実行しました。結果を確認してください'; break;
       }
       case 'croppage': case 'savecrop': case 'previewfigure': {
         const id = getPreviewId(); let entry = entries.find((e) => e.id === id);
@@ -855,7 +868,7 @@ async function handle(action) {
             figs.push({ id: fid, page, caption: raw ? raw.slice(0, 200) : '図 ' + (figs.length + 1), relativePath: 'fig:' + fid, rect: r }); entry.figures = figs;
             try { await storeEntry(entry); } catch (e) { await DB.del('blobs', 'fig:' + fid); throw e; }
             await loadEntries(); info = '図を別ファイルとして保存しました';
-            if (VISION.enabled()) { try { await readFigure(id, fid, say); info += '。AIが図を読み取りました（未確認）'; } catch (e) { info += '（AIの読み取りは失敗：' + (e.message || e) + '）'; } }
+            // 図の保存ではAIを起動しない。保存後にプレビューから任意で読み取る。
             entry = entries.find((x) => x.id === id) || entry; preview = sourcePreview(entry);
           }
         }
@@ -888,7 +901,7 @@ async function handle(action) {
   } catch (e) { ok = false; info = '操作失敗：' + (e.message || e); }
   busy = false;
   try {
-    if (['textpreview', 'reviewtext', 'savecrop', 'reocr'].includes(action)) finishTextPreview(ok, info, materials, preview);
+    if (['textpreview', 'reviewtext', 'verifymaterial', 'savecrop', 'reocr'].includes(action)) finishTextPreview(ok, info, materials, preview);
     else if (action === 'croppage') finishCropView(ok, info, materials, preview);
     else finishMaterial(ok, info, materials);
   } catch (e) { console.error(e); }
@@ -908,9 +921,8 @@ function settingsUI() {
     p.innerHTML = '<b>ローカルAI設定</b><p style="margin:8px 0">モデルは端末内で動作し、初回だけダウンロードします。大きいほど賢く、重くなります。</p>';
     const sel = document.createElement('select'); sel.style.cssText = 'width:100%;padding:8px;margin-bottom:8px'; p.append(sel);
     const st = document.createElement('p'); st.style.cssText = 'margin:6px 0;color:#566'; p.append(st);
-    const vl = document.createElement('label'); vl.style.cssText = 'display:block;margin:10px 0;font-size:13px';
-    const vc = document.createElement('input'); vc.type = 'checkbox'; vc.checked = lsGet('nya.vision') === '1'; vc.onchange = () => lsSet('nya.vision', vc.checked ? '1' : '0');
-    vl.append(vc, document.createTextNode(' 図を切り出したら画像AIで読み取る（Qwen2-VL 2B・初回約2GB。切り出し後に時間がかかります）')); p.append(vl);
+    const vl = document.createElement('p'); vl.style.cssText = 'margin:10px 0;font-size:13px';
+    vl.textContent = '図の画像AI読み取りは保存後の図プレビューから任意で実行できます。'; p.append(vl);
     const load = document.createElement('button'); load.textContent = 'いまモデルを読み込む'; p.append(load);
     const close = document.createElement('button'); close.textContent = '閉じる'; close.style.marginLeft = '8px'; close.onclick = () => p.remove(); p.append(close);
     document.body.append(p);
