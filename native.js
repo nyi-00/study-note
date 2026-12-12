@@ -296,7 +296,14 @@ function showViewer(title, blob, kind) {
 
 /* ---------- 検算・検証の補助 ---------- */
 function numericValue(raw) {
-  const str = raw.normalize('NFKC').replace(/×/g, '*').replace(/÷/g, '/').replace(/−/g, '-').replace(/\s+/g, '');
+  let str = raw.normalize('NFKC').replace(/_/g, '').replace(/[・･·]/g, '*');
+  // 順列・組合せ: 7P3 / 7C3 / P(7,3) / C(7,3)
+  const perm = (n, r, comb) => { n = +n; r = +r; if (!Number.isInteger(n) || !Number.isInteger(r) || r < 0 || n < 0 || r > n || n > 30) return null; if (comb) r = Math.min(r, n - r); let v = 1; for (let i = 0; i < r; i++) { v = comb ? v * (n - i) / (i + 1) : v * (n - i); } return Math.round(v); };
+  let bad = false;
+  str = str.replace(/(\d+)\s*([PCpc])\s*(\d+)/g, (m, n, k, r) => { const v = perm(n, r, /[Cc]/.test(k)); if (v === null) { bad = true; return '0'; } return '(' + v + ')'; })
+           .replace(/([PCpc])\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)/g, (m, k, n, r) => { const v = perm(n, r, /[Cc]/.test(k)); if (v === null) { bad = true; return '0'; } return '(' + v + ')'; });
+  if (bad) return null;
+  str = str.replace(/×/g, '*').replace(/÷/g, '/').replace(/−/g, '-').replace(/\s+/g, '');
   const ch = [...str]; let i = 0;
   if (!ch.length || ch.length > 100) return null;
   const take = (c) => { if (i < ch.length && ch[i] === c) { i++; return true; } return false; };
@@ -320,6 +327,7 @@ function arithmeticReview(text) {
   let count = 0, unsupported = 0, previous = null; const errors = [], passed = [];
   for (const line of text.split('\n')) {
     let raw = line.normalize('NFKC').trim(); if (!raw) continue;
+    raw = raw.replace(/\([^()]*[\u3040-\u30ff\u3400-\u9fff][^()]*\)/g, '').trim();
     if (raw.endsWith('通り')) raw = raw.slice(0, -2).trim();
     if (raw.startsWith('=') && previous) raw = previous + raw;
     const parts = raw.split('=');
@@ -774,6 +782,7 @@ async function handle(action) {
   } catch (e) { console.error(e); }
 }
 
+window.__nya = { arithmeticReview, numericValue };
 window.webkit = { messageHandlers: { study: { postMessage: (a) => { Promise.resolve(handle(String(a))).catch((e) => console.error(e)); } } } };
 
 /* ---------- 設定パネル ---------- */
