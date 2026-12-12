@@ -165,9 +165,63 @@ async function sourceCanvas(entry, page) {
     return { canvas: await renderPdfPage(pdf, page, 2000), count: pdf.numPages };
   }
   if (entry.kind === 'image') return { canvas: await imageCanvas(blob, 2400), count: 1 };
+  if (entry.kind === 'svg') {
+    const doc = parseSvg(await blob.text()); const [w, h] = svgSize(doc); doc.documentElement.setAttribute('width', w); doc.documentElement.setAttribute('height', h);
+    if (!doc.documentElement.getAttribute('xmlns')) doc.documentElement.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+    const url = URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(doc)], { type: 'image/svg+xml' }));
+    try {
+      const img = new Image(); img.src = url; await img.decode();
+      const k = Math.min(3, 2000 / Math.max(w, h)); const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(w * k)); c.height = Math.max(1, Math.round(h * k));
+      const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height); ctx.drawImage(img, 0, 0, c.width, c.height);
+      return { canvas: c, count: 1 };
+    } finally { URL.revokeObjectURL(url); }
+  }
   throw fail('原本ページを表示できません');
 }
 const canvasJpeg = (c, q) => c.toDataURL('image/jpeg', q);
+
+
+/* ---------- SVG（ChatGPTなどが作った図）の取り込み ---------- */
+function parseSvg(text) {
+  const doc = new DOMParser().parseFromString(text, 'image/svg+xml');
+  if (doc.querySelector('parsererror') || !doc.documentElement || doc.documentElement.localName !== 'svg') throw fail('SVGとして読み取れません');
+  doc.querySelectorAll('script, foreignObject').forEach((n) => n.remove()); // 実行されうる要素は除去
+  return doc;
+}
+function svgSize(doc) {
+  const r = doc.documentElement; const num = (v) => { const n = parseFloat(v); return Number.isFinite(n) && n > 0 && !/%/.test(v || '') ? n : 0; };
+  let w = num(r.getAttribute('width')), h = num(r.getAttribute('height'));
+  const vb = (r.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+  if ((!w || !h) && vb.length === 4 && vb[2] > 0 && vb[3] > 0) { if (!w && !h) { w = vb[2]; h = vb[3]; } else if (!w) w = h * vb[2] / vb[3]; else h = w * vb[3] / vb[2]; }
+  return [w || 800, h || 600];
+}
+function svgExtract(text) {
+  const doc = parseSvg(text); const out = ['【SVG図】']; const r = doc.documentElement;
+  const t = r.querySelector('title'), d = r.querySelector('desc');
+  if (t && t.textContent.trim()) out.push('タイトル：' + t.textContent.trim().slice(0, 200));
+  if (d && d.textContent.trim()) out.push('説明：' + d.textContent.trim().slice(0, 600));
+  const [w, h] = svgSize(doc); out.push('画面サイズ：' + Math.round(w) + '×' + Math.round(h) + '（座標はSVG座標系。原点は左上、y軸は下向き）');
+  const num = (n, a) => parseFloat(n.getAttribute(a));
+  const texts = [...r.querySelectorAll('text')].map((n) => {
+    let x = num(n, 'x'), y = num(n, 'y'); const tr = /translate\(\s*([-\d.]+)[\s,]+([-\d.]+)/.exec(n.getAttribute('transform') || '');
+    if (!Number.isFinite(x)) x = tr ? +tr[1] : 0; if (!Number.isFinite(y)) y = tr ? +tr[2] : 0;
+    return { x, y, s: n.textContent.replace(/\s+/g, ' ').trim() };
+  }).filter((q) => q.s).sort((a, b) => (Math.abs(a.y - b.y) > 6 ? a.y - b.y : a.x - b.x));
+  if (texts.length) {
+    const lines = []; let cur = null;
+    for (const q of texts) { if (cur && Math.abs(cur.y - q.y) <= 6) cur.parts.push(q.s); else { cur = { y: q.y, parts: [q.s] }; lines.push(cur); } }
+    out.push('図中の文字：'); for (const l of lines.slice(0, 80)) out.push(l.parts.join('  '));
+  }
+  const count = (sel) => r.querySelectorAll(sel).length; const names = [['line', '線'], ['polyline', '折れ線'], ['polygon', '多角形'], ['rect', '長方形'], ['circle', '円'], ['ellipse', '楕円'], ['path', '曲線・パス']];
+  const kinds = names.map(([s2, n2]) => [n2, count(s2)]).filter((x) => x[1]); if (kinds.length) out.push('図形：' + kinds.map((x) => x[0] + x[1] + '個').join('、'));
+  const geo = []; const f = (v) => (Number.isFinite(v) ? Math.round(v * 10) / 10 : '?');
+  r.querySelectorAll('line').forEach((n, i) => { if (i < 24) geo.push('線 (' + f(num(n, 'x1')) + ',' + f(num(n, 'y1')) + ')→(' + f(num(n, 'x2')) + ',' + f(num(n, 'y2')) + ')'); });
+  r.querySelectorAll('circle').forEach((n, i) => { if (i < 12) geo.push('円 中心(' + f(num(n, 'cx')) + ',' + f(num(n, 'cy')) + ') 半径' + f(num(n, 'r'))); });
+  r.querySelectorAll('rect').forEach((n, i) => { if (i < 12) geo.push('長方形 左上(' + f(num(n, 'x') || 0) + ',' + f(num(n, 'y') || 0) + ') 幅' + f(num(n, 'width')) + ' 高さ' + f(num(n, 'height'))); });
+  r.querySelectorAll('polygon, polyline').forEach((n, i) => { if (i < 12) geo.push((n.localName === 'polygon' ? '多角形 ' : '折れ線 ') + (n.getAttribute('points') || '').trim().slice(0, 120)); });
+  if (geo.length) { out.push('座標：'); out.push(...geo); }
+  return out.join('\n').slice(0, 6000);
+}
 
 /* ---------- OCR ---------- */
 let tessWorker = null;
@@ -187,6 +241,7 @@ async function ocrCanvas(canvas) {
 // 戻り値: {body, method, info}
 async function recognize(blob, kind, progress) {
   if (kind === 'text') return { body: new TextDecoder('utf-8').decode(await blob.arrayBuffer()), method: 'text', info: [] };
+  if (kind === 'svg') { const body = svgExtract(await blob.text()); return { body, method: 'svg', info: [{ page: 1, method: 'svg', lowConfidence: 0 }] }; }
   if (kind === 'image') {
     const r = await ocrCanvas(await imageCanvas(blob, 3000));
     const method = r.text.trim() ? 'ocr' : 'unread';
@@ -711,7 +766,7 @@ async function handle(action) {
   // ---- ファイル選択が必要な操作は、await の前にダイアログを開く（iPadの制限対策）
   let filesPromise = null;
   if (action === 'knowledge') filesPromise = pickFiles('.json,application/json', false);
-  else if (action === 'import') filesPromise = pickFiles('.pdf,.txt,.md,.csv,image/*,application/pdf,text/plain', true);
+  else if (action === 'import') filesPromise = pickFiles('.pdf,.txt,.md,.csv,.svg,image/*,image/svg+xml,application/pdf,text/plain', true);
   if (busy) { finishMaterial(false, '知識データの処理中です。もう一度操作してください', materials); return; }
   busy = true;
   let ok = true, info = '完了しました', preview = null;
@@ -732,9 +787,9 @@ async function handle(action) {
         let count = 0, dup = 0;
         for (const f of files) {
           const ext = (f.name.split('.').pop() || '').toLowerCase();
-          const kind = ['txt', 'md', 'csv'].includes(ext) ? 'text' : (ext === 'pdf' || f.type === 'application/pdf') ? 'pdf' : 'image';
+          const kind = ['txt', 'md', 'csv'].includes(ext) ? 'text' : (ext === 'svg' || f.type === 'image/svg+xml') ? 'svg' : (ext === 'pdf' || f.type === 'application/pdf') ? 'pdf' : 'image';
           if (await sameBytesExist(subject, f)) { dup++; continue; }
-          say('取り込み中：' + f.name); await addMaterial(f.name, subject, kind, f); count++;
+          say('取り込み中：' + f.name); await addMaterial(f.name, subject, kind, kind === 'svg' ? new Blob([f], { type: 'image/svg+xml' }) : f); count++;
         }
         info = count + '件保存・重複' + dup + '件'; break;
       }
@@ -748,7 +803,7 @@ async function handle(action) {
       case 'preview': case 'textpreview': {
         const id = getPreviewId(); const item = entries.find((e) => e.id === id); if (!item) throw fail('資料が見つかりません');
         if (action === 'textpreview') preview = await sourcePreviewFull(item);
-        else { const blob = await blobBytes(id); showViewer(item.name, blob, item.kind); info = '原本を表示しました'; }
+        else { const blob = await blobBytes(id); showViewer(item.name, blob, item.kind === 'svg' ? 'image' : item.kind); info = '原本を表示しました'; }
         break;
       }
       case 'reocr': {
