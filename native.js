@@ -296,7 +296,14 @@ function showViewer(title, blob, kind) {
 
 /* ---------- 検算・検証の補助 ---------- */
 function numericValue(raw) {
-  const str = raw.normalize('NFKC').replace(/×/g, '*').replace(/÷/g, '/').replace(/−/g, '-').replace(/\s+/g, '');
+  let str = raw.normalize('NFKC').replace(/_/g, '').replace(/[・･·]/g, '*');
+  // 順列・組合せ: 7P3 / 7C3 / P(7,3) / C(7,3)
+  const perm = (n, r, comb) => { n = +n; r = +r; if (!Number.isInteger(n) || !Number.isInteger(r) || r < 0 || n < 0 || r > n || n > 30) return null; if (comb) r = Math.min(r, n - r); let v = 1; for (let i = 0; i < r; i++) { v = comb ? v * (n - i) / (i + 1) : v * (n - i); } return Math.round(v); };
+  let bad = false;
+  str = str.replace(/(\d+)\s*([PCpc])\s*(\d+)/g, (m, n, k, r) => { const v = perm(n, r, /[Cc]/.test(k)); if (v === null) { bad = true; return '0'; } return '(' + v + ')'; })
+           .replace(/([PCpc])\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)/g, (m, k, n, r) => { const v = perm(n, r, /[Cc]/.test(k)); if (v === null) { bad = true; return '0'; } return '(' + v + ')'; });
+  if (bad) return null;
+  str = str.replace(/×/g, '*').replace(/÷/g, '/').replace(/−/g, '-').replace(/\s+/g, '');
   const ch = [...str]; let i = 0;
   if (!ch.length || ch.length > 100) return null;
   const take = (c) => { if (i < ch.length && ch[i] === c) { i++; return true; } return false; };
@@ -320,6 +327,7 @@ function arithmeticReview(text) {
   let count = 0, unsupported = 0, previous = null; const errors = [], passed = [];
   for (const line of text.split('\n')) {
     let raw = line.normalize('NFKC').trim(); if (!raw) continue;
+    raw = raw.replace(/\([^()]*[\u3040-\u30ff\u3400-\u9fff][^()]*\)/g, '').trim();
     if (raw.endsWith('通り')) raw = raw.slice(0, -2).trim();
     if (raw.startsWith('=') && previous) raw = previous + raw;
     const parts = raw.split('=');
@@ -388,8 +396,13 @@ const AI = {
     return (w.prebuiltAppConfig.model_list || []).filter((m) => /Instruct|-it-|Qwen3|Phi|gemma|Llama/i.test(m.model_id) && !/-1k$/.test(m.model_id) && (m.vram_required_MB || 0) <= 6000 && /q4f16_1|q4f32_1/.test(m.model_id))
       .map((m) => ({ id: m.model_id, vram: m.vram_required_MB || 0 }));
   },
-  async ensure(cb) {
-    if (this.engine) return this.engine;
+  loading: null,
+  ensure(cb) {
+    if (this.engine) return Promise.resolve(this.engine);
+    if (!this.loading) this.loading = this.load(cb).finally(() => { this.loading = null; });
+    return this.loading;
+  },
+  async load(cb) {
     const w = await this.lib();
     const report = (r) => { const m = 'AIモデル準備中 ' + Math.round((r.progress || 0) * 100) + '%（' + (r.text || '').slice(0, 40) + '）'; if (cb) cb(m); if (this.progress) this.progress(m); };
     const tryLoad = async (id) => { const e = await w.CreateMLCEngine(id, { initProgressCallback: report }); this.engine = e; this.modelId = id; return e; };
@@ -402,15 +415,24 @@ const AI = {
       throw fail('AIモデルを読み込めません：' + (e1.message || e1));
     }
   },
-  unload() { try { if (this.engine && this.engine.unload) this.engine.unload(); } catch (e) {} this.engine = null; },
+  unload() { const e = this.engine; this.engine = null; this.loading = null; try { if (e && e.unload) e.unload().catch(() => {}); } catch (x) {} },
   chat(system, user, opt = {}) {
     const run = async () => {
       const eng = await this.ensure(opt.onProgress);
       const req = { messages: [{ role: 'system', content: system }, { role: 'user', content: user }], temperature: opt.temperature ?? 0.3, max_tokens: opt.max_tokens ?? 1200, stream: false };
       if (opt.json) req.response_format = { type: 'json_object' };
       let res;
-      try { res = await eng.chat.completions.create(req); }
-      catch (e) { if (opt.json) { delete req.response_format; res = await eng.chat.completions.create(req); } else throw e; }
+      const go = async (e) => {
+        try { return await e.chat.completions.create(req); }
+        catch (err) {
+          if (/Model not loaded|reload|device.*lost|context.*lost/i.test(String(err && err.message || err))) {
+            this.engine = null; const e2 = await this.ensure(opt.onProgress); return await e2.chat.completions.create(req);
+          }
+          throw err;
+        }
+      };
+      try { res = await go(eng); }
+      catch (e) { if (opt.json) { delete req.response_format; res = await go(this.engine || eng); } else throw e; }
       return (res.choices[0].message.content || '').trim();
     };
     const p = this.queue.then(run, run); this.queue = p.catch(() => {}); return p;
@@ -505,7 +527,7 @@ async function verifyEntry(original) {
         const k = topic.keyword; if (typeof k !== 'string' || !k || k.length > 60 || k === '学習用語' || /[0-9０-９@/:\n]/.test(k)) throw fail('安全な検索語を取得できません'); keyword = k;
       }
       const standard = knowledgeMatches(subject, chunk, keyword);
-      if (!cache[keyword]) { let online = []; try { online = await onlineEvidence(keyword); } catch (e) { netErr[keyword] = e.message; } cache[keyword] = online; }
+      if (!cache[keyword]) { let online = []; try { online = await onlineEvidence(/数学|算数/.test(subject) && !/数学/.test(keyword) ? keyword + ' 数学' : keyword); } catch (e) { netErr[keyword] = e.message; } cache[keyword] = online; }
       const online = cache[keyword];
       const evidence = standard.slice(0, 2).concat(online.slice(0, 2)); const internalCount = Math.min(standard.length, 2);
       const srcs = () => evidence.map((e) => { const x = { ...e }; x.quote = x.text; delete x.text; return x; });
@@ -760,6 +782,7 @@ async function handle(action) {
   } catch (e) { console.error(e); }
 }
 
+window.__nya = { arithmeticReview, numericValue };
 window.webkit = { messageHandlers: { study: { postMessage: (a) => { Promise.resolve(handle(String(a))).catch((e) => console.error(e)); } } } };
 
 /* ---------- 設定パネル ---------- */
