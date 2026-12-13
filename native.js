@@ -533,7 +533,7 @@ function readVerificationDecision(r, evidenceCount, internalCount) {
 /* ---------- ローカルAI（WebLLM） ---------- */
 // v10: separate inference lifecycle from the page and never reuse a crashed worker.
 function createAIWorker10(report) {
-  const worker = new Worker(new URL('ai-worker.js?v=10', location.href), { type: 'module' });
+  const worker = new Worker(new URL('ai-worker.js?v=11', location.href), { type: 'module' });
   let dead = false, next = 0;
   const pending = new Map();
   const stop = (reason) => {
@@ -588,7 +588,7 @@ const AI = {
   },
   async load(cb) {
     await this.lib();
-    const report = (r) => { const m = 'AIモデル準備中 ' + Math.round((r.progress || 0) * 100) + '%（' + (r.text || '').slice(0, 40) + '）'; if (cb) cb(m); if (this.progress) this.progress(m); };
+    const report = (r) => { const m = r.phase === 'chat' ? r.text : 'AIモデル準備中 ' + Math.round((r.progress || 0) * 100) + '%（' + (r.text || '').slice(0, 40) + '）'; if (this.progress) this.progress(m); else if (cb) cb(m); };
     const tryLoad = async (id) => {
       const e = createAIWorker10(report);
       try { await e.call('load', { id, context: this.recoveryContext || null }); }
@@ -622,7 +622,7 @@ const AI = {
       const fatal = e => /exit\s*\(\s*[1-9]\d*\s*\)|Program terminated|already been disposed|disposed|AI worker|abort|out of memory|memory access out of bounds|device.*lost|context.*lost|Model not loaded|reload|RuntimeError|GPU.*(?:error|fail)/i.test(detail(e));
       const fmt = e => /response.format|json.schema|grammar|structured output|json_object/i.test(detail(e));
       const context = e => /context.*(?:length|window|limit|exceed)|too many tokens|prompt.*(?:too long|length)|max.*token/i.test(detail(e));
-      let last, res;
+      let last, res, retryContext = null;
       try {
         try { res = await eng.chat.completions.create(req); }
         catch (err) {
@@ -636,8 +636,9 @@ const AI = {
           console.warn('AI first attempt failed', model, last);
           if (opt.onProgress) opt.onProgress('AI実行エラー。モデルを解放し、出力上限を下げて1回再試行します…');
           await this.unload();
-          // Only reduce KV-cache for short requests; keep source text and larger contexts intact.
-          this.recoveryContext = fatal(last) && system.length + user.length < 1000 ? 2048 : null;
+          // Try smaller KV cache on Qwen2.5 for modest inputs; preserve the entire prompt. Other architectures retain model defaults.
+          this.recoveryContext = fatal(last) && /^Qwen2\.5-/.test(model) && system.length + user.length <= 1500 ? 2048 : null;
+          retryContext = this.recoveryContext;
           try { eng = await this.ensure(opt.onProgress); } finally { this.recoveryContext = null; }
           model = this.modelId || this.wanted();
           req.max_tokens = Math.min(req.max_tokens, 640);
@@ -653,10 +654,11 @@ const AI = {
       } catch (err) {
         console.error('AI generation failed', {model, maxTokens:req.max_tokens, promptChars:system.length+user.length}, err);
         if (fatal(err)) await this.unload();
-        throw fail('モデル '+model+'／出力上限 '+req.max_tokens+'／入力 '+(system.length+user.length)+'文字：'+detail(err)+(fatal(err)?'。AI設定の短文テストで動作を確認してください。':''));
+        throw fail('モデル '+model+'／出力上限 '+req.max_tokens+'／入力 '+(system.length+user.length)+'文字／再試行KV設定 '+(retryContext || '既定')+'：'+detail(err)+(fatal(err)?'。AI設定の長文入力テストで動作を確認してください。':''));
       }
     };
-    const p = this.queue.then(run, run); this.queue = p.catch(() => {}); return p;
+    const runWithProgress = async () => { this.progress = opt.onProgress || null; try { return await run(); } finally { this.progress = null; } };
+    const p = this.queue.then(runWithProgress, runWithProgress); this.queue = p.catch(() => {}); return p;
   }
 };
 
@@ -1177,13 +1179,27 @@ function settingsUI() {
     const vl = document.createElement('p'); vl.style.cssText = 'margin:10px 0;font-size:13px';
     vl.textContent = '図の画像AI読み取りは保存後の図プレビューから任意で実行できます。'; p.append(vl);
     const load = document.createElement('button'); load.textContent = 'いまモデルを読み込む'; p.append(load);
-    const test = document.createElement('button'); test.textContent = '短文テスト（v10）'; test.style.marginLeft = '8px'; p.append(test);
+    const test = document.createElement('button'); test.textContent = '短文テスト（v11）'; test.style.marginLeft = '8px'; p.append(test);
     test.onclick = async () => {
       if (generating || busy) { st.textContent = '処理が終了してから試してください。'; return; }
       busy = true; test.disabled = true; sel.disabled = true; load.disabled = true;
       try { const result = await AI.chat('日本語で短く答える。', '「動作確認」とだけ答えてください。', {max_tokens:64,temperature:0,onProgress:m=>st.textContent=m}); st.textContent = '短文生成成功：'+result; }
       catch(e) { st.textContent = '短文生成失敗：'+String(e.message||e); }
       finally { busy=false; test.disabled=false; sel.disabled=false; load.disabled=false; }
+    };
+    const longTest = document.createElement('button'); longTest.textContent = '長文入力テスト（v11）'; longTest.style.marginTop='8px'; p.append(longTest);
+    longTest.onclick = async () => {
+      if (generating || busy) { st.textContent = '処理が終了してから試してください。'; return; }
+      busy=true; longTest.disabled=true; test.disabled=true; sel.disabled=true; load.disabled=true;
+      const sys='日本語で短く答える。';
+      const sample='順列では順番を区別する。組合せでは順番を区別しない。異なるものから選ぶ個数に注意する。';
+      const end='\n以上の資料に関係なく「動作確認」とだけ答えてください。';
+      const input=sample.repeat(100).slice(0,1346-sys.length-end.length)+end;
+      try {
+        const result=await AI.chat(sys,input,{max_tokens:64,temperature:0,onProgress:m=>st.textContent=m});
+        st.textContent='長文入力テスト成功（'+(sys.length+input.length)+'文字／出力上限64／'+AI.modelId+'）：'+result;
+      } catch(e) { st.textContent='長文入力テスト失敗：'+String(e.message||e); }
+      finally { busy=false; longTest.disabled=false; test.disabled=false; sel.disabled=false; load.disabled=false; }
     };
     const close = document.createElement('button'); close.textContent = '閉じる'; close.style.marginLeft = '8px'; close.onclick = () => p.remove(); p.append(close);
     document.body.append(p);
