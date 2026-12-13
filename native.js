@@ -419,7 +419,15 @@ function showViewer(title, blob, kind, extra) {
   w.style.cssText = 'position:fixed;inset:0;z-index:99999;background:#fff;display:flex;flex-direction:column';
   const bar = document.createElement('div'); bar.style.cssText = 'display:flex;gap:10px;align-items:center;padding:10px 14px;border-bottom:1px solid #dce5f1';
   const t = document.createElement('b'); t.textContent = title; t.style.flex = '1';
-  const close = document.createElement('button'); close.textContent = '閉じる'; close.onclick = () => { w.remove(); URL.revokeObjectURL(url); };
+  const test = document.createElement('button'); test.textContent = '短文テスト（v10）'; test.style.marginLeft = '8px'; p.append(test);
+    test.onclick = async () => {
+      if (generating || busy) { st.textContent = '処理が終了してから試してください。'; return; }
+      busy = true; test.disabled = true; sel.disabled = true; load.disabled = true;
+      try { const result = await AI.chat('日本語で短く答える。', '「動作確認」とだけ答えてください。', {max_tokens:64,temperature:0,onProgress:m=>st.textContent=m}); st.textContent = '短文生成成功：'+result; }
+      catch(e) { st.textContent = '短文生成失敗：'+String(e.message||e); }
+      finally { busy=false; test.disabled=false; sel.disabled=false; load.disabled=false; }
+    };
+    const close = document.createElement('button'); close.textContent = '閉じる'; close.onclick = () => { w.remove(); URL.revokeObjectURL(url); };
   const url = URL.createObjectURL(blob);
   const open = document.createElement('a'); open.textContent = '別タブで開く'; open.href = url; open.target = '_blank'; open.style.cssText = 'color:#2b52ad';
   bar.append(t, open, close); w.append(bar);
@@ -523,8 +531,41 @@ function readVerificationDecision(r, evidenceCount, internalCount) {
 }
 
 /* ---------- ローカルAI（WebLLM） ---------- */
+// v10: separate inference lifecycle from the page and never reuse a crashed worker.
+function createAIWorker10(report) {
+  const worker = new Worker(new URL('ai-worker.js?v=10', location.href), { type: 'module' });
+  let dead = false, next = 0;
+  const pending = new Map();
+  const stop = (reason) => {
+    if (dead) return;
+    dead = true; worker.terminate();
+    for (const p of pending.values()) { clearTimeout(p.timer); p.reject(fail(reason)); }
+    pending.clear();
+  };
+  worker.onmessage = ({data:m}) => {
+    if (!m) return;
+    if (m.type === 'progress') { try { report(m.value); } catch (_) {} return; }
+    const p = pending.get(m.id); if (!p) return;
+    pending.delete(m.id); clearTimeout(p.timer);
+    if (m.ok) p.resolve(m.value); else p.reject(fail(m.error || 'AI worker error'));
+  };
+  worker.onerror = e => { if (e.preventDefault) e.preventDefault(); stop('AI worker error: ' + (e.message || '実行環境の異常終了')); };
+  worker.onmessageerror = () => stop('AI worker message error');
+  return {
+    call(op, payload) {
+      if (dead) return Promise.reject(fail('AI worker already stopped'));
+      return new Promise((resolve,reject) => {
+        const id = ++next;
+        const timer = setTimeout(() => stop('AI worker timeout: '+op), 15*60*1000);
+        pending.set(id,{resolve,reject,timer});
+        try { worker.postMessage({id,op,payload}); } catch (e) { stop('AI worker error: '+String(e.message||e)); }
+      });
+    },
+    terminate() { stop('AI worker stopped'); }
+  };
+}
 const AI = {
-  engine: null, modelId: null, webllm: null, queue: Promise.resolve(), progress: null,
+  engine: null, worker: null, modelId: null, webllm: null, queue: Promise.resolve(), progress: null,
   defaultModel: 'Qwen2.5-3B-Instruct-q4f16_1-MLC', safeModel: 'Qwen2.5-1.5B-Instruct-q4f16_1-MLC',
   wanted() { return lsGet('nya.model') || this.defaultModel; },
   async lib() {
@@ -546,9 +587,14 @@ const AI = {
     return this.loading;
   },
   async load(cb) {
-    const w = await this.lib();
+    await this.lib();
     const report = (r) => { const m = 'AIモデル準備中 ' + Math.round((r.progress || 0) * 100) + '%（' + (r.text || '').slice(0, 40) + '）'; if (cb) cb(m); if (this.progress) this.progress(m); };
-    const tryLoad = async (id) => { const e = await w.CreateMLCEngine(id, { initProgressCallback: report }); this.engine = e; this.modelId = id; return e; };
+    const tryLoad = async (id) => {
+      const e = createAIWorker10(report);
+      try { await e.call('load', { id, context: this.recoveryContext || null }); }
+      catch (err) { e.terminate(); throw err; }
+      this.activeContext = this.recoveryContext || null; this.worker = e; this.engine = { chat: { completions: { create: req => e.call('chat', req) } } }; this.modelId = id; return this.engine;
+    };
     const want = this.wanted();
     try { return await tryLoad(want); }
     catch (e1) {
@@ -562,17 +608,18 @@ const AI = {
   async unload() {
     const pending = this.loading;
     if (pending) { try { await pending; } catch (_) {} }
-    const e = this.engine; this.engine = null; this.modelId = null;
-    try { if (e && e.unload) await e.unload(); } catch (err) { console.warn('AI unload:', err); }
+    const e = this.worker; this.worker = null; this.engine = null; this.modelId = null; this.activeContext = null;
+    if (e) e.terminate();
   },
   chat(system, user, opt = {}) {
     const run = async () => {
+      if (this.activeContext && system.length + user.length >= 1000) await this.unload();
       let eng = await this.ensure(opt.onProgress);
       let model = this.modelId || this.wanted();
       const req = { messages: [{ role: 'system', content: system }, { role: 'user', content: user }], temperature: opt.temperature ?? 0.3, max_tokens: opt.max_tokens ?? 1200, stream: false };
       if (opt.json) req.response_format = { type: 'json_object' };
       const detail = e => String(e && e.message || e || '不明');
-      const fatal = e => /exit\s*\(\s*[1-9]\d*\s*\)|Program terminated|abort|out of memory|memory access out of bounds|device.*lost|context.*lost|Model not loaded|reload|RuntimeError|GPU.*(?:error|fail)/i.test(detail(e));
+      const fatal = e => /exit\s*\(\s*[1-9]\d*\s*\)|Program terminated|already been disposed|disposed|AI worker|abort|out of memory|memory access out of bounds|device.*lost|context.*lost|Model not loaded|reload|RuntimeError|GPU.*(?:error|fail)/i.test(detail(e));
       const fmt = e => /response.format|json.schema|grammar|structured output|json_object/i.test(detail(e));
       const context = e => /context.*(?:length|window|limit|exceed)|too many tokens|prompt.*(?:too long|length)|max.*token/i.test(detail(e));
       let last, res;
@@ -589,7 +636,10 @@ const AI = {
           console.warn('AI first attempt failed', model, last);
           if (opt.onProgress) opt.onProgress('AI実行エラー。モデルを解放し、出力上限を下げて1回再試行します…');
           await this.unload();
-          eng = await this.ensure(opt.onProgress); model = this.modelId || this.wanted();
+          // Only reduce KV-cache for short requests; keep source text and larger contexts intact.
+          this.recoveryContext = fatal(last) && system.length + user.length < 1000 ? 2048 : null;
+          try { eng = await this.ensure(opt.onProgress); } finally { this.recoveryContext = null; }
+          model = this.modelId || this.wanted();
           req.max_tokens = Math.min(req.max_tokens, 640);
           // Keep the original prompt, including saved source excerpts. Do not silently drop source data.
           try { res = await eng.chat.completions.create(req); }
@@ -603,7 +653,7 @@ const AI = {
       } catch (err) {
         console.error('AI generation failed', {model, maxTokens:req.max_tokens, promptChars:system.length+user.length}, err);
         if (fatal(err)) await this.unload();
-        throw fail('モデル '+model+'／出力上限 '+req.max_tokens+'／入力 '+(system.length+user.length)+'文字：'+detail(err)+(fatal(err)?'。AI設定で軽量モデルを選び、再試行してください。':''));
+        throw fail('モデル '+model+'／出力上限 '+req.max_tokens+'／入力 '+(system.length+user.length)+'文字：'+detail(err)+(fatal(err)?'。AI設定の短文テストで動作を確認してください。':''));
       }
     };
     const p = this.queue.then(run, run); this.queue = p.catch(() => {}); return p;
@@ -1127,6 +1177,14 @@ function settingsUI() {
     const vl = document.createElement('p'); vl.style.cssText = 'margin:10px 0;font-size:13px';
     vl.textContent = '図の画像AI読み取りは保存後の図プレビューから任意で実行できます。'; p.append(vl);
     const load = document.createElement('button'); load.textContent = 'いまモデルを読み込む'; p.append(load);
+    const test = document.createElement('button'); test.textContent = '短文テスト（v10）'; test.style.marginLeft = '8px'; p.append(test);
+    test.onclick = async () => {
+      if (generating || busy) { st.textContent = '処理が終了してから試してください。'; return; }
+      busy = true; test.disabled = true; sel.disabled = true; load.disabled = true;
+      try { const result = await AI.chat('日本語で短く答える。', '「動作確認」とだけ答えてください。', {max_tokens:64,temperature:0,onProgress:m=>st.textContent=m}); st.textContent = '短文生成成功：'+result; }
+      catch(e) { st.textContent = '短文生成失敗：'+String(e.message||e); }
+      finally { busy=false; test.disabled=false; sel.disabled=false; load.disabled=false; }
+    };
     const close = document.createElement('button'); close.textContent = '閉じる'; close.style.marginLeft = '8px'; close.onclick = () => p.remove(); p.append(close);
     document.body.append(p);
     st.textContent = navigator.gpu ? '現在の設定：' + AI.wanted() : 'このブラウザはWebGPU非対応です。iPadOS 26以降のSafariで開いてください。';
@@ -1135,7 +1193,7 @@ function settingsUI() {
       for (const m of list) { const o = document.createElement('option'); o.value = m.id; o.textContent = m.id.replace(/-MLC$/, '') + '（約' + (m.vram / 1000).toFixed(1) + 'GB）'; if (m.id === cur) o.selected = true; sel.append(o); }
       sel.onchange = async () => { if(generating || busy){sel.value=AI.wanted();st.textContent='処理が終了してから変更してください。';return;} const id=sel.value;sel.disabled=true;load.disabled=true;try{await AI.unload();lsSet('nya.model',id);st.textContent='保存しました。次の生成から使います：'+id;}finally{sel.disabled=false;load.disabled=false;} };
     } catch (e) { st.textContent = String(e.message || e); }
-    load.onclick = async () => { load.disabled = true; try { await AI.ensure((m) => { st.textContent = m; }); st.textContent = '読み込み完了：' + AI.modelId; } catch (e) { st.textContent = String(e.message || e); } load.disabled = false; };
+    load.onclick = async () => { if (generating || busy) { st.textContent='処理中です。';return; } busy=true; load.disabled=true; test.disabled=true; sel.disabled=true; try { await AI.ensure((m) => { st.textContent = m; }); st.textContent = '読み込み完了：' + AI.modelId; } catch (e) { st.textContent = String(e.message || e); } finally { busy=false;load.disabled=false;test.disabled=false;sel.disabled=false; } };
   };
   document.body.append(btn);
 }
