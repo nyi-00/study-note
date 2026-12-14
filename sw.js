@@ -1,5 +1,5 @@
-const V='nya-study-v14';
-const SHELL=['./','index.html','native.js','ai-worker.js?v=14','symbols.js','manifest.webmanifest','icon-180.png','icon-192.png','icon-512.png'];
+const V='nya-study-v16';
+const SHELL=['./','index.html','native.js','ai-worker.js?v=16','symbols.js','manifest.webmanifest','icon-180.png','icon-192.png','icon-512.png'];
 self.addEventListener('install',e=>{e.waitUntil(caches.open(V).then(c=>c.addAll(SHELL)).then(()=>self.skipWaiting()))});
 self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==V&&k.startsWith('nya-study-')).map(k=>caches.delete(k)))).then(()=>self.clients.claim()))});
 const CDN=/^https:\/\/(cdnjs\.cloudflare\.com|cdn\.jsdelivr\.net)\//;
