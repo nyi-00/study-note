@@ -531,7 +531,7 @@ function readVerificationDecision(r, evidenceCount, internalCount) {
 /* ---------- ローカルAI（WebLLM） ---------- */
 // v10: separate inference lifecycle from the page and never reuse a crashed worker.
 function createAIWorker10(report) {
-  const worker = new Worker(new URL('ai-worker.js?v=16', location.href), { type: 'module' });
+  const worker = new Worker(new URL('ai-worker.js?v=17', location.href), { type: 'module' });
   let dead = false, next = 0;
   const pending = new Map();
   const stop = (reason) => {
@@ -584,19 +584,19 @@ const AI = {
       .map((m) => ({ id: m.model_id, vram: m.vram_required_MB || 0 }));
   },
   loading: null,
-  ensure(cb, id = this.wanted()) {
+  ensure(cb, id = this.wanted(), context = null) {
     if (this.engine) return Promise.resolve(this.engine);
-    if (!this.loading) this.loading = this.load(cb, id).finally(() => { this.loading = null; });
+    if (!this.loading) this.loading = this.load(cb, id, context).finally(() => { this.loading = null; });
     return this.loading;
   },
-  async load(cb, want) {
+  async load(cb, want, context = null) {
     await this.lib();
     const report = (r) => { const m = r.phase === 'chat' ? r.text : 'AIモデル準備中 ' + Math.round((r.progress || 0) * 100) + '%（' + (r.text || '').slice(0, 40) + '）'; if (this.progress) this.progress(m); else if (cb) cb(m); };
     const tryLoad = async (id) => {
       const e = createAIWorker10(report);
-      try { await e.call('load', { id, context: this.recoveryContext || null }); }
+      try { await e.call('load', { id, context: context || null }); }
       catch (err) { e.terminate(); throw err; }
-      this.activeContext = this.recoveryContext || null; this.worker = e; this.engine = { chat: { completions: { create: req => e.call('chat', req) } } }; this.modelId = id; return this.engine;
+      this.activeContext = context || null; this.worker = e; this.engine = { chat: { completions: { create: req => e.call('chat', req) } } }; this.modelId = id; return this.engine;
     };
     try { return await tryLoad(want); }
     catch (e1) { throw fail('指定モデル '+want+' を読み込めません：' + (e1.message || e1)); }
@@ -614,8 +614,9 @@ const AI = {
   chat(system, user, opt = {}) {
     const run = async () => {
       const wanted = this.wanted(opt.role);
-      if (this.engine && (this.modelId !== wanted || opt.fresh || (this.activeContext && system.length + user.length >= 1000))) await this.unload(true);
-      let eng = await this.ensure(opt.onProgress, wanted);
+      const requestedContext = opt.context ?? null;
+      if (this.engine && (this.modelId !== wanted || opt.fresh || this.activeContext !== requestedContext)) await this.unload(true);
+      let eng = await this.ensure(opt.onProgress, wanted, requestedContext);
       let model = this.modelId || wanted;
       const req = { messages: [{ role: 'system', content: system }, { role: 'user', content: user }], temperature: opt.temperature ?? 0.3, max_tokens: opt.max_tokens ?? 1200, stream: false };
       if (opt.stream && !opt.json) req.stream = true;
@@ -639,9 +640,8 @@ const AI = {
           if (opt.onProgress) opt.onProgress('AI実行エラー。モデルを解放し、出力上限を下げて1回再試行します…');
           await this.unload();
           // Try smaller KV cache on Qwen2.5 for modest inputs; preserve the entire prompt. Other architectures retain model defaults.
-          this.recoveryContext = fatal(last) && /^Qwen2\.5-/.test(model) && system.length + user.length <= 1500 ? 2048 : null;
-          retryContext = this.recoveryContext;
-          try { eng = await this.ensure(opt.onProgress, wanted); } finally { this.recoveryContext = null; }
+          retryContext = fatal(last) && /^Qwen2\.5-/.test(model) && system.length + user.length <= 1500 ? 2048 : requestedContext;
+          eng = await this.ensure(opt.onProgress, wanted, retryContext);
           model = this.modelId || wanted;
           req.max_tokens = Math.min(req.max_tokens, 640);
           // Keep the original prompt, including saved source excerpts. Do not silently drop source data.
@@ -662,7 +662,7 @@ const AI = {
       } catch (err) {
         console.error('AI generation failed', {model, maxTokens:req.max_tokens, promptChars:system.length+user.length}, err);
         if (fatal(err)) await this.unload();
-        throw fail('モデル '+model+'／出力上限 '+req.max_tokens+'／入力 '+(system.length+user.length)+'文字／再試行KV設定 '+(retryContext || '既定')+'：'+detail(err)+(fatal(err)?'。AI設定の連続生成テストで動作を確認してください。':''));
+        throw fail('モデル '+model+'／出力上限 '+req.max_tokens+'／入力 '+(system.length+user.length)+'文字／再試行KV設定 '+(retryContext || requestedContext || '既定')+'：'+detail(err)+(fatal(err)?'。AI設定の連続生成テストで動作を確認してください。':''));
       }
     };
     const runWithProgress = async () => { this.progress = opt.onProgress || null; try { return await run(); } finally { this.progress = null; } };
@@ -825,24 +825,35 @@ async function askLesson13(meta,req,subject,unit,onProgress,options={}){
     const job=jobs[i],part=state.parts[i],label='本文 '+(i+1)+'/'+jobs.length;
     if(part.done)onProgress(label+'：保存済みの生成結果を復元');
     let calls=0;
+    const savedLabel=persistent?'生成済み部分は保存済み':'試験データは未保存';
+    // v17: use a smaller output *per request*, not a shorter explanation.
+    // Retain all successful completions and continue at the next boundary.
+    const ctx=/^Qwen2\.5-/.test(model)?2048:null;
+    let budget=[64,128].includes(part.budget)?part.budget:128;
     while(!part.done){
-      if(calls++>=12)throw fail(label+'：途中保存済み。続きは同じ条件で自動生成を実行してください。');
+      if(calls++>=24)throw fail(label+'：続きの生成を一時停止（'+savedLabel+'）。同じ条件で再実行してください。');
       const user=notePrompt16(job,part.text);
-      const opts={max_tokens:256,temperature:0.2,role:'teacher',noRetry:true,returnPartial:true,onProgress:m=>onProgress(label+'：'+m)};
-      onProgress(label+'：'+(part.text?'続きを生成中（途中保存済み）':'生成中'));
-      let result;
-      try{result=await AI.chat(SYS_NOTE13,user,opts);}
-      catch(first){
-        if(!/exit|disposed|out of memory|RuntimeError|AI worker|device.*lost/i.test(first.message||''))throw fail(label+'：'+first.message+'（生成済み部分は保持）');
-        onProgress(label+'：新しい実行環境で再試行（生成済み部分は保持）');
-        try{result=await AI.chat(SYS_NOTE13,user,{...opts,fresh:true});}catch(e){throw fail(label+'：'+e.message+'（生成済み部分は保持）');}
+      const opts={max_tokens:budget,context:ctx,temperature:0.2,role:'teacher',noRetry:true,returnPartial:true,onProgress:m=>onProgress(label+'：'+m)};
+      onProgress(label+'：'+(part.text?'続きを生成':'生成')+'（保存済み '+part.text.length+'文字／1回 '+budget+'トークン）');
+      let result, last;
+      const retryable=e=>/exit|disposed|out of memory|RuntimeError|AI worker|device.*lost|memory access|abort|context.*lost/i.test(String(e?.message||e));
+      const attempts=[{max_tokens:budget,fresh:false},{max_tokens:64,fresh:true}];
+      for(let t=0;t<attempts.length;t++){
+        const attempt=attempts[t];
+        if(t)onProgress(label+'：新しい実行環境・64トークンずつで再試行（'+savedLabel+'）');
+        try{
+          const r=await AI.chat(SYS_NOTE13,user,{...opts,...attempt});
+          if(!r||typeof r.text!=='string'||!r.text.trim()||!['stop','length'].includes(r.finishReason))throw fail('出力形式が不正です');
+          const joined=joinOutput16(part.text,r.text);
+          if(joined===part.text||(part.text&&part.text.slice(-512).includes(r.text.trim())))throw fail('続きが重複しました');
+          result={...r,joined};budget=attempt.max_tokens;break;
+        }catch(e){last=e;if(t===0&&!retryable(e)&&!/重複|出力形式/.test(String(e.message||e)))break;}
       }
-      if(!result||typeof result.text!=='string'||!result.text.trim()||!['stop','length'].includes(result.finishReason))throw fail(label+'：出力形式が不正です（途中保存済み）');
-      const joined=joinOutput16(part.text,result.text);
-      if(joined===part.text || (part.text && part.text.slice(-512).includes(result.text.trim())))throw fail(label+'：続きが重複しました。途中保存済み。同じ条件で再実行してください。');
-      part.text=joined;
+      if(!result){part.budget=64;await persist();throw fail(label+'：'+String(last?.message||last||'生成失敗')+'（'+savedLabel+'）。同じ条件で再開できます。');}
+      part.text=result.joined;part.budget=budget;
       part.done=result.finishReason==='stop';
       await persist();
+      onProgress(label+'：'+(part.done?'この部分の生成完了':'続きあり')+'／'+part.text.length+'文字（'+savedLabel+'）');
     }
     pages.push(...makeLessonPages(part.text,unit));if(job.id)sourceIds.add(job.id);
   }
@@ -1285,14 +1296,14 @@ function settingsUI() {
     p.innerHTML = '<b>ローカルAI設定</b><p style="margin:8px 0">モデルは端末内で動作し、初回だけダウンロードします。役割別にモデルを指定できます。初期設定では共通モデルを使用します。</p>';
     const sel = document.createElement('select'); sel.style.cssText = 'width:100%;padding:8px;margin-bottom:8px'; p.append(sel);
     const roleBox = document.createElement('details'); roleBox.style.marginBottom='8px';
-    const rs = document.createElement('summary'); rs.textContent='役割別モデル設定（v16）'; roleBox.append(rs); p.append(roleBox);
+    const rs = document.createElement('summary'); rs.textContent='役割別モデル設定（v17）'; roleBox.append(rs); p.append(roleBox);
     const roleNote=document.createElement('p'); roleNote.textContent='担当切替はプログラムが管理します。統括AIによる計画・専門分野別判断はまだ未実装です。画像認識は従来の専用AIです。'; roleBox.append(roleNote);
     const roleSelects = [];
     const st = document.createElement('p'); st.style.cssText = 'margin:6px 0;color:#566;white-space:pre-wrap;overflow-wrap:anywhere'; p.append(st);
     const vl = document.createElement('p'); vl.style.cssText = 'margin:10px 0;font-size:13px';
     vl.textContent = '図の画像AI読み取りは保存後の図プレビューから任意で実行できます。'; p.append(vl);
     const load = document.createElement('button'); load.textContent = 'いまモデルを読み込む'; p.append(load);
-    const test = document.createElement('button'); test.textContent = '短文テスト（v16）'; test.style.marginLeft = '8px'; p.append(test);
+    const test = document.createElement('button'); test.textContent = '短文テスト（v17）'; test.style.marginLeft = '8px'; p.append(test);
     test.onclick = async () => {
       if (generating || busy) { st.textContent = '処理が終了してから試してください。'; return; }
       busy = true; test.disabled = true; sel.disabled = true; load.disabled = true;
@@ -1300,7 +1311,7 @@ function settingsUI() {
       catch(e) { st.textContent = '短文生成失敗：'+String(e.message||e); }
       finally { busy=false; test.disabled=false; sel.disabled=false; load.disabled=false; }
     };
-    const longTest = document.createElement('button'); longTest.textContent = '段階別入力テスト（v16）'; longTest.style.marginTop='8px'; p.append(longTest);
+    const longTest = document.createElement('button'); longTest.textContent = '段階別入力テスト（v17）'; longTest.style.marginTop='8px'; p.append(longTest);
     longTest.onclick = async () => {
       if (generating || busy) { st.textContent = '処理が終了してから試してください。'; return; }
       busy=true; longTest.disabled=true; test.disabled=true; sel.disabled=true; load.disabled=true;
@@ -1321,20 +1332,22 @@ function settingsUI() {
       } catch(e) { st.textContent=results.join(' / ')+'\n'+current+'文字で停止：'+String(e.message||e); }
       finally { busy=false; longTest.disabled=false; test.disabled=false; sel.disabled=false; load.disabled=false; }
     };
-    const noteTest=document.createElement('button');noteTest.textContent='分割・結合ノートテスト（v16）';noteTest.style.marginTop='8px';p.append(noteTest);
+    const noteTest=document.createElement('button');noteTest.textContent='分割・結合ノートテスト（v17）';noteTest.style.marginTop='8px';p.append(noteTest);
     noteTest.onclick=async()=>{
       if(generating||busy){st.textContent='処理中です。';return;}
       busy=true;noteTest.disabled=true;longTest.disabled=true;test.disabled=true;sel.disabled=true;load.disabled=true;
       try{
+        if(!storageReady)throw fail('保存領域が利用できないため診断を中止しました');
         await AI.unload();
         const sample='架空の動作確認用資料。もち公式 F(x)=7x+13 と定義する。x=2 のとき F(2)=27。';
         const meta={knowledge:sample+'\n'+('動作確認資料では、定義と適用例を区別して記録する。'.repeat(16)),coverage:[]};
-        const result=await askLesson13(meta,{difficulty:'2',explanationLevel:'plain'},'動作確認','もち公式',m=>st.textContent=m,{persist:false});
-        st.textContent='分割ノートテスト完了（保存なし）／'+result.body.length/2+'ページ。内容を確認してください。\n'+result.body.join('\n');
+        const result=await askLesson13(meta,{kind:'diagnostic-v17',difficulty:'2',explanationLevel:'plain'},'動作確認','もち公式',m=>st.textContent=m);
+        st.textContent='分割ノートテスト完了（本棚への保存なし）／'+result.body.length/2+'ページ。内容を確認してください。\n'+result.body.join('\n');
+        if(result.checkpointKey)try{await DB.del('kv',result.checkpointKey);}catch(e){console.warn('診断データの整理失敗',e);}
       }catch(e){st.textContent='分割ノートテスト失敗：'+String(e.message||e);}
       finally{busy=false;noteTest.disabled=false;longTest.disabled=false;test.disabled=false;sel.disabled=false;load.disabled=false;}
     };
-    const repeatTest=document.createElement('button'); repeatTest.textContent='連続生成テスト（v16）'; repeatTest.style.marginTop='8px'; p.append(repeatTest);
+    const repeatTest=document.createElement('button'); repeatTest.textContent='連続生成テスト（v17）'; repeatTest.style.marginTop='8px'; p.append(repeatTest);
     repeatTest.onclick=async()=>{
       if(generating||busy){st.textContent='処理中です。';return;}
       busy=true; for(const el of [repeatTest,noteTest,longTest,test,sel,load])el.disabled=true;

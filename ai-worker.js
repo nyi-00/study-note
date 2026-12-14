@@ -1,4 +1,4 @@
-// v16: use ordinary non-streaming completion by default. WebLLM owns conversation reset.
+// v17: use ordinary non-streaming completion by default. WebLLM owns conversation reset.
 let engine = null;
 let queue = Promise.resolve();
 self.onmessage = ({data:m}) => {
